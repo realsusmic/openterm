@@ -39,7 +39,7 @@ pub fn command(platform: &str, shell: &str) -> &'static str {
         LINUX_SCRIPT
     }
 }
-// hey github these are not viruses fyi 
+// hey github these are not viruses fyi
 // also the amount of fucking time this fucking took ..
 // Shell is read from the live process (`ps -p $$`), not $SHELL, because $SHELL
 // is the passwd entry and can differ from the shell actually running over SSH.
@@ -60,7 +60,8 @@ const WINDOWS_POWERSHELL_SCRIPT: &str = r#"$os=Get-CimInstance Win32_OperatingSy
 // only the uptime value shape differs on cmd.
 // Count the system-wide processor keys since the CMD environment can be group-local.
 // Display each reported model once. Identical model names can cover different core types.
-const WINDOWS_CMD_SCRIPT: &str = r#"@systeminfo>"%TEMP%\sys.info" 2>nul & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"OS Name" "%TEMP%\sys.info"') do @for /f "tokens=*" %c in ("%b") do @echo os      %c & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"OS Version" "%TEMP%\sys.info"') do @for /f "tokens=1" %c in ("%b") do @echo kernel  %c & echo shell   cmd & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"System Boot Time" "%TEMP%\sys.info"') do @for /f "tokens=*" %c in ("%b") do @echo uptime  since %c & <nul set /p "=cpu     " & (for /f "tokens=2,*" %a in ('reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor" /s /v ProcessorNameString 2^>nul ^| findstr /l ProcessorNameString ^| sort /unique') do @<nul set /p "=[%b] ") & for /f %n in ('reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor" 2^>nul ^| find /c "HKEY_LOCAL_MACHINE"') do @echo - %nc & set /a "a_mb=0,t_mb=0" >nul & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"Available Physical Memory" "%TEMP%\sys.info"') do @for /f "tokens=1,2 delims=," %c in ("%b") do @for /f "tokens=1" %e in ("%d") do @set /a "a_mb=%c*1000+%e" >nul & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"Total Physical Memory" "%TEMP%\sys.info"') do @for /f "tokens=1,2 delims=," %c in ("%b") do @for /f "tokens=1" %e in ("%d") do @set /a "t_mb=%c*1000+%e,u_mb=t_mb-a_mb" >nul & for /f %u in ('set /a "u_mb/1024"') do @for /f %v in ('set /a "(u_mb-u_mb/1024*1024)*10/1024"') do @for /f %w in ('set /a "t_mb/1024"') do @for /f %x in ('set /a "(t_mb-t_mb/1024*1024)*10/1024"') do @echo memory  %u.%v GiB / %w.%x GiB & echo term    openterm & del "%TEMP%\sys.info" >nul 2>&1"#;
+// Prefix each three-digit MB suffix with 1, then subtract 1000 to force decimal.
+const WINDOWS_CMD_SCRIPT: &str = r#"@systeminfo>"%TEMP%\sys.info" 2>nul & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"OS Name" "%TEMP%\sys.info"') do @for /f "tokens=*" %c in ("%b") do @echo os      %c & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"OS Version" "%TEMP%\sys.info"') do @for /f "tokens=1" %c in ("%b") do @echo kernel  %c & echo shell   cmd & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"System Boot Time" "%TEMP%\sys.info"') do @for /f "tokens=*" %c in ("%b") do @echo uptime  since %c & <nul set /p "=cpu     " & (for /f "tokens=2,*" %a in ('reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor" /s /v ProcessorNameString 2^>nul ^| findstr /l ProcessorNameString ^| sort /unique') do @<nul set /p "=[%b] ") & for /f %n in ('reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor" 2^>nul ^| find /c "HKEY_LOCAL_MACHINE"') do @echo - %nc & set /a "a_mb=0,t_mb=0" >nul & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"Available Physical Memory" "%TEMP%\sys.info"') do @for /f "tokens=1,2 delims=," %c in ("%b") do @for /f "tokens=1" %e in ("%d") do @set /a "a_mb=%c*1000+1%e-1000" >nul & for /f "tokens=1,* delims=:" %a in ('findstr /B /C:"Total Physical Memory" "%TEMP%\sys.info"') do @for /f "tokens=1,2 delims=," %c in ("%b") do @for /f "tokens=1" %e in ("%d") do @set /a "t_mb=%c*1000+1%e-1000,u_mb=t_mb-a_mb" >nul & for /f %u in ('set /a "u_mb/1024"') do @for /f %v in ('set /a "(u_mb-u_mb/1024*1024)*10/1024"') do @for /f %w in ('set /a "t_mb/1024"') do @for /f %x in ('set /a "(t_mb-t_mb/1024*1024)*10/1024"') do @echo memory  %u.%v GiB / %w.%x GiB & echo term    openterm & del "%TEMP%\sys.info" >nul 2>&1"#;
 pub fn ansi(shell: &str) -> String {
     let mut s = System::new();
     s.refresh_memory();
@@ -243,6 +244,62 @@ mod tests {
             !stdout.to_ascii_lowercase().contains("powershell"),
             "CMD output invoked PowerShell"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_memory_groups_with_leading_zeroes_are_decimal() {
+        use std::os::windows::process::CommandExt;
+
+        let snapshot =
+            std::env::temp_dir().join(format!("openterm-memory-{}.info", uuid::Uuid::new_v4()));
+        let start = WINDOWS_CMD_SCRIPT.find("set /a \"a_mb=").unwrap();
+        let end = WINDOWS_CMD_SCRIPT.find(" & echo term").unwrap();
+        let script = WINDOWS_CMD_SCRIPT[start..end].replace(
+            r#""%TEMP%\sys.info""#,
+            &format!("\"{}\"", snapshot.display()),
+        );
+
+        for (total, available) in [
+            (32_008, 8_009),
+            (32_064, 8_078),
+            (32_099, 8_000),
+            (32_999, 8_099),
+        ] {
+            std::fs::write(
+                &snapshot,
+                format!(
+                    "Total Physical Memory: {},{:03} MB\r\nAvailable Physical Memory: {},{:03} MB\r\n",
+                    total / 1000,
+                    total % 1000,
+                    available / 1000,
+                    available % 1000,
+                ),
+            ).unwrap();
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/d", "/q", "/c"])
+                .raw_arg(&script)
+                .output();
+            std::fs::remove_file(&snapshot).unwrap();
+            let output = result.expect("failed to run CMD memory calculation");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let used = total - available;
+            let expected = format!(
+                "memory  {}.{} GiB / {}.{} GiB",
+                used / 1024,
+                (used % 1024) * 10 / 1024,
+                total / 1024,
+                (total % 1024) * 10 / 1024,
+            );
+            assert!(output.status.success(), "CMD failed: {stdout}\n{stderr}");
+            assert!(stderr.trim().is_empty(), "CMD reported: {stderr}");
+            assert_eq!(
+                stdout.trim(),
+                expected,
+                "total={total}, available={available}"
+            );
+        }
     }
 
     /// Smoke test: the dispatcher picking the right constant means nothing if
