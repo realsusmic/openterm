@@ -45,10 +45,15 @@ call :need go          || goto :missing
 rem a C toolchain — MSVC cl.exe (preferred) or clang
 where cl.exe >nul 2>nul
 if %ERRORLEVEL% NEQ 0 (
-    where clang.exe >nul 2>nul
+    rem not a developer prompt - try to bring MSVC in ourselves
+    call :vcvars
+    where cl.exe >nul 2>nul
     if !ERRORLEVEL! NEQ 0 (
-        echo [x] no C compiler found. Install VS Build Tools or LLVM/clang.
-        goto :fail
+        where clang.exe >nul 2>nul
+        if !ERRORLEVEL! NEQ 0 (
+            echo [x] no C compiler found. Install VS Build Tools or LLVM/clang.
+            goto :fail
+        )
     )
 )
 
@@ -179,6 +184,25 @@ if %ERRORLEVEL% NEQ 0 (
         exit /b 1
     )
 )
+exit /b 0
+
+rem ========================================================================
+rem  Pull MSVC into this shell when it isn't a developer command prompt.
+rem  Kept out of any ( ) block: %ProgramFiles(x86)% breaks parenthesised ifs.
+rem ========================================================================
+:vcvars
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" set "VSWHERE=%ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" exit /b 1
+set "VSPATH="
+for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VSPATH=%%i"
+if not defined VSPATH exit /b 1
+set "VCVARS=%VSPATH%\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" exit /b 1
+rem vcvars64 calls vswhere by bare name, so its folder has to resolve on PATH
+for %%d in ("%VSWHERE%") do set "PATH=%%~dpd;%PATH%"
+echo [i] msvc : initialising from %VSPATH%
+call "%VCVARS%" >nul
 exit /b 0
 
 :missing

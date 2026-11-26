@@ -25,13 +25,7 @@ pub(super) fn settings_page(ui: &mut Ui, app: &OpenTerm, acts: &mut Vec<Act>) {
                     );
 
                     ui.add_space(14.0);
-                    let icon =
-                        egui::Image::new(egui::include_image!("../../assets/icons/github.svg"))
-                            .fit_to_exact_size(vec2(18.0, 18.0))
-                            .tint(fg());
-                    if ui
-                        .add(egui::Button::image(icon))
-                        .on_hover_text("Open OpenTerm on GitHub")
+                    if super::widgets::icon_btn(ui, "Open OpenTerm on GitHub", crate::icons::github)
                         .clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(

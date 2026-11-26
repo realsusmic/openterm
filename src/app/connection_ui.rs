@@ -29,11 +29,21 @@ fn connection_card(ui: &mut Ui, connection: ConnectionType, selected: bool) -> R
     let color = if selected || hovered { fg() } else { fg_dim() };
     let center = pos2(rect.center().x, rect.top() + 17.0);
     match connection {
+        ConnectionType::Ssh => icons::ssh(painter, center, color),
+        ConnectionType::Telnet => icons::telnet(painter, center, color),
+        ConnectionType::Rsh => icons::rsh(painter, center, color),
+        ConnectionType::Xdmcp => icons::xdmcp(painter, center, color),
+        ConnectionType::Rdp => icons::rdp(painter, center, color),
+        ConnectionType::Vnc => icons::vnc(painter, center, color),
+        ConnectionType::Ftp => icons::ftp(painter, center, color),
+        ConnectionType::Sftp => icons::sftp(painter, center, color),
+        ConnectionType::Serial => icons::serial(painter, center, color),
         ConnectionType::File => icons::folder(painter, center, color),
-        ConnectionType::Shell | ConnectionType::Serial => icons::prompt(painter, center, color),
+        ConnectionType::Shell => icons::prompt(painter, center, color),
+        ConnectionType::Browser => icons::browser(painter, center, color),
+        ConnectionType::Mosh => icons::mosh(painter, center, color),
+        ConnectionType::AwsS3 => icons::aws_s3(painter, center, color),
         ConnectionType::Wsl => icons::wsl(painter, center, color),
-        ConnectionType::Browser => icons::info(painter, center, color),
-        _ => icons::server(painter, center, color),
     }
     painter.text(
         pos2(rect.center().x, rect.bottom() - 11.0),

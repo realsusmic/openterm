@@ -1,7 +1,7 @@
 //! Window title bar, status bar, and resizing.
 
 use super::commands::platform_label;
-use super::widgets::{icon_at, ui_f};
+use super::widgets::icon_at;
 use super::{Act, OpenTerm, SettingsTab};
 use crate::icons;
 use crate::theme::*;
@@ -40,19 +40,30 @@ pub(super) fn titlebar(ctx: &egui::Context, app: &mut OpenTerm, acts: &mut Vec<A
                 };
                 Rect::from_center_size(pos2(x, rect.center().y), vec2(30.0, 28.0))
             });
+            let menus_limit = settings_rect
+                .map(|settings| settings.left() - 8.0)
+                .unwrap_or(native_controls_left - 8.0);
+            let logo_left = rect.left()
+                + if cfg!(target_os = "macos") {
+                    78.0
+                } else {
+                    10.0
+                };
+            let logo_rect =
+                Rect::from_min_size(pos2(logo_left, rect.center().y - 12.0), vec2(24.0, 24.0));
+            let menus_left = logo_rect.right() + 6.0;
+            let menus_width = super::menus::width(ui);
+            let compact = menus_limit - menus_left < menus_width;
+            let menus_rect = Rect::from_min_size(
+                pos2(menus_left, rect.top() + 5.0),
+                vec2(if compact { 58.0 } else { menus_width }, TITLE_H - 10.0),
+            );
 
-            // Keep the drag hit target completely clear of settings and native
-            // window controls. A full-width drag interaction swallowed their
-            // clicks on undecorated Windows/Linux windows.
+            // Keep dragging clear of the menus, settings, and window controls.
+            let drag_left = menus_rect.right() + 4.0;
             let drag_rect = Rect::from_min_max(
-                rect.min,
-                pos2(
-                    settings_rect
-                        .map(|settings| settings.left() - 4.0)
-                        .unwrap_or(native_controls_left)
-                        .max(rect.left()),
-                    rect.bottom(),
-                ),
+                pos2(drag_left, rect.top()),
+                pos2(menus_limit.max(drag_left), rect.bottom()),
             );
             let drag = ui.interact(drag_rect, Id::new("ot_drag"), Sense::click_and_drag());
             if drag.drag_started() {
@@ -62,39 +73,12 @@ pub(super) fn titlebar(ctx: &egui::Context, app: &mut OpenTerm, acts: &mut Vec<A
                 toggle_max(ctx, &mut app.window_maximized);
             }
 
-            let left = rect.left()
-                + if cfg!(target_os = "macos") {
-                    78.0
-                } else {
-                    12.0
-                };
-            if cfg!(target_os = "macos") || rect.width() >= 300.0 {
-                let badge =
-                    Rect::from_min_size(pos2(left, rect.center().y - 11.0), vec2(22.0, 22.0));
-                p.rect(
-                    badge,
-                    Rounding::same(6.0),
-                    bg4(),
-                    Stroke::new(1.0_f32, border_d()),
-                );
-                icons::prompt(&p, badge.center(), fg());
-                p.text(
-                    pos2(badge.right() + 9.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "OpenTerm",
-                    medium(12.5),
-                    fg(),
-                );
-            }
-            if rect.width() >= 620.0 {
-                p.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Workspace",
-                    ui_f(),
-                    fg_dim(),
-                );
-            }
+            icons::openterm(&p, logo_rect.center());
+            ui.interact(logo_rect, Id::new("ot_logo"), Sense::hover())
+                .on_hover_text(concat!("Openterm v", env!("CARGO_PKG_VERSION")));
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(menus_rect), |ui| {
+                super::menus::show(ui, app, acts, compact);
+            });
 
             if let Some(settings_rect) = settings_rect {
                 let active = app.settings_tab == SettingsTab::Active;

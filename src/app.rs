@@ -25,6 +25,7 @@ mod commands;
 mod connection_ui;
 mod file_picker;
 mod files;
+mod menus;
 mod sessions;
 mod settings_ui;
 mod sidebar;
@@ -541,7 +542,6 @@ pub struct OpenTerm {
 impl OpenTerm {
     pub fn new(cc: &eframe::CreationContext, mut settings: Settings) -> Self {
         wake::set(cc.egui_ctx.clone());
-        egui_extras::install_image_loaders(&cc.egui_ctx);
         let available_terminals = available_terminals();
         let default_terminal = resolved_terminal(&settings.default_shell, &available_terminals);
         if !available_terminals.is_empty()

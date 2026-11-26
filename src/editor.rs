@@ -40,11 +40,32 @@ pub struct Editor {
     pub files: Vec<OpenFile>,
     pub active: Option<usize>,
     remote_save: Option<RemoteSave>,
+    menu_command: Option<EditorCommand>,
+}
+
+pub enum EditorCommand {
+    Save,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 pub type Flash = Option<(String, bool)>;
 
 impl Editor {
+    pub fn has_editable_file(&self) -> bool {
+        self.active
+            .and_then(|index| self.files.get(index))
+            .is_some_and(|file| !file.read_only && file.hex_data.is_none())
+    }
+
+    pub fn menu_command(&mut self, command: EditorCommand) {
+        self.menu_command = Some(command);
+    }
+
     pub fn open_bytes(&mut self, path: &Path, bytes: Vec<u8>) -> Result<(), String> {
         if let Some(i) = self.files.iter().position(|f| f.path == path) {
             self.active = Some(i);
@@ -300,6 +321,40 @@ impl Editor {
         };
 
         let id = Id::new(("editor_text", &self.files[idx].path));
+        if let Some(command) = self.menu_command.take() {
+            ui.memory_mut(|memory| memory.request_focus(id));
+            let event = match command {
+                EditorCommand::Save => {
+                    flash = self.save(idx);
+                    None
+                }
+                EditorCommand::Copy => Some(egui::Event::Copy),
+                EditorCommand::Cut => Some(egui::Event::Cut),
+                EditorCommand::Paste => {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    None
+                }
+                EditorCommand::Undo | EditorCommand::Redo | EditorCommand::SelectAll => {
+                    Some(egui::Event::Key {
+                        key: if matches!(command, EditorCommand::SelectAll) {
+                            Key::A
+                        } else if matches!(command, EditorCommand::Redo) {
+                            Key::Y
+                        } else {
+                            Key::Z
+                        },
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    })
+                }
+            };
+            if let Some(event) = event {
+                ui.input_mut(|input| input.events.push(event));
+            }
+        }
         if ui.memory(|m| m.has_focus(id))
             && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
         {
@@ -510,5 +565,55 @@ mod tests {
             Some(&[0, 1, 254, 255][..])
         );
         assert!(editor.files[0].read_only);
+    }
+
+    #[test]
+    fn menu_commands_select_copy_cut_undo_and_save_remote_text() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::settings::ThemeMode::Dark);
+        let mut editor = Editor::default();
+        let original = "hello λ\nworld";
+        editor
+            .open_remote(1, "/example.txt", original.as_bytes().to_vec())
+            .unwrap();
+        let mut time = 0.0;
+        let mut frame = |editor: &mut Editor| {
+            time += 1.0;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.ui(ui);
+                    });
+                },
+            )
+        };
+        frame(&mut editor);
+        editor.menu_command(EditorCommand::SelectAll);
+        frame(&mut editor);
+        editor.menu_command(EditorCommand::Copy);
+        assert_eq!(frame(&mut editor).platform_output.copied_text, original);
+        editor.menu_command(EditorCommand::Cut);
+        frame(&mut editor);
+        assert_eq!(editor.files[0].text, "");
+        assert!(editor.files[0].dirty);
+        editor.menu_command(EditorCommand::Undo);
+        frame(&mut editor);
+        assert_eq!(editor.files[0].text, original);
+        editor.menu_command(EditorCommand::Redo);
+        frame(&mut editor);
+        assert_eq!(editor.files[0].text, "");
+        editor.menu_command(EditorCommand::Save);
+        frame(&mut editor);
+        let save = editor
+            .take_remote_save()
+            .expect("menu save should queue an SFTP write");
+        assert_eq!(save.path, "/example.txt");
+        assert_eq!(save.session_id, 1);
+        assert!(save.data.is_empty());
     }
 }
