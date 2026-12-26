@@ -9,7 +9,7 @@ import (
 	"runtime"
 
 	"github.com/ebitengine/purego"
-	
+
 	"github.com/ebitengine/purego/objc"
 )
 
