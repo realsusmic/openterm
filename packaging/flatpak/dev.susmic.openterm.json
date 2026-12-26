@@ -1,0 +1,52 @@
+{
+  "app-id": "dev.susmic.openterm",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "49",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable", "org.freedesktop.Sdk.Extension.golang"],
+  "command": "openterm",
+  "finish-args": [
+    "--share=network", "--share=ipc", "--socket=wayland", "--socket=fallback-x11",
+    "--device=dri", "--filesystem=home", "--socket=ssh-auth",
+    "--talk-name=org.freedesktop.secrets", "--talk-name=org.freedesktop.Flatpak"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/golang/bin",
+    "env": {"CARGO_NET_OFFLINE": "true", "CGO_ENABLED": "0", "GOPROXY": "off", "GOSUMDB": "off"}
+  },
+  "cleanup": ["/lib/zig", "/bin/zig"],
+  "modules": [
+    {
+      "name": "zig",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -Dm755 zig /app/lib/zig/zig",
+        "cp -a lib /app/lib/zig/lib",
+        "mkdir -p /app/bin && ln -s /app/lib/zig/zig /app/bin/zig"
+      ],
+      "sources": [
+        {"type": "archive", "url": "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz", "sha256": "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea", "only-arches": ["x86_64"]},
+        {"type": "archive", "url": "https://ziglang.org/download/0.13.0/zig-linux-aarch64-0.13.0.tar.xz", "sha256": "041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556", "only-arches": ["aarch64"]}
+      ]
+    },
+    {
+      "name": "openterm",
+      "buildsystem": "simple",
+      "build-commands": [
+        "mkdir -p target/native",
+        "zig build-lib native/fastgrid.zig -O ReleaseFast -fPIC -femit-bin=target/native/libfastgrid.a",
+        "env -u FLATPAK_ID cargo test --locked --offline",
+        "cargo build --release --locked --offline",
+        "cd agent && GOFLAGS=-mod=vendor go test -short ./...",
+        "cd agent && GOFLAGS='-mod=vendor -trimpath' go build -ldflags '-s -w' -o ../target/otm-agent .",
+        "install -Dm755 target/release/openterm /app/bin/openterm",
+        "install -Dm755 target/otm-agent /app/bin/otm-agent",
+        "install -Dm644 packaging/flatpak/dev.susmic.openterm.desktop /app/share/applications/dev.susmic.openterm.desktop",
+        "install -Dm644 packaging/flatpak/dev.susmic.openterm.metainfo.xml /app/share/metainfo/dev.susmic.openterm.metainfo.xml",
+        "install -Dm644 assets/icons/openterm.svg /app/share/icons/hicolor/scalable/apps/dev.susmic.openterm.svg",
+        "install -Dm644 LICENSE /app/share/licenses/dev.susmic.openterm/LICENSE"
+      ],
+      "sources": [{"type": "dir", "path": "../../target/flatpak-source"}]
+    }
+  ]
+}

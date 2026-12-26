@@ -120,15 +120,15 @@ pub fn set_terminal_font(ctx: &egui::Context, selected: Option<FontData>) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "inter".into(),
-        FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        FontData::from_static(include_bytes!("../agent/fonts/Inter-Regular.ttf")),
     );
     fonts.font_data.insert(
         "inter-medium".into(),
-        FontData::from_static(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+        FontData::from_static(include_bytes!("../agent/fonts/Inter-Medium.ttf")),
     );
     fonts.font_data.insert(
         "jbmono".into(),
-        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+        FontData::from_static(include_bytes!("../agent/fonts/JetBrainsMono-Regular.ttf")),
     );
 
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();

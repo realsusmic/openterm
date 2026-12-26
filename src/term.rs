@@ -47,10 +47,41 @@ extern "C" {
 
 // ───────────────────────── state machine semantics ─────────────────────────
 
-#[derive(Clone)]
+/// A scrolled-off row. Trailing blanks are dropped and `links` is empty when
+/// the row has no hyperlinks, so history costs what was printed rather than
+/// the full window width.
 struct GridRow {
-    cells: Vec<Cell>,
-    links: Vec<u32>,
+    cells: Box<[Cell]>,
+    links: Box<[u32]>,
+}
+
+impl GridRow {
+    fn compact(cells: &[Cell], links: &[u32]) -> Self {
+        let end = visible_len(cells, links);
+        let links = &links[..end.min(links.len())];
+        Self {
+            cells: cells[..end].into(),
+            links: if links.iter().any(|&id| id != 0) {
+                links.into()
+            } else {
+                Box::default()
+            },
+        }
+    }
+}
+
+/// Columns up to the last cell that paints anything.
+fn visible_len(cells: &[Cell], links: &[u32]) -> usize {
+    cells
+        .iter()
+        .enumerate()
+        .rposition(|(index, c)| {
+            !(c.bg == DEF_BG
+                && c.attrs == 0
+                && links.get(index).copied().unwrap_or(0) == 0
+                && (c.glyph == 32 || c.glyph == 0))
+        })
+        .map_or(0, |i| i + 1)
 }
 
 pub struct DcsSequence {
@@ -114,11 +145,13 @@ impl TermState {
         if self.alt.is_some() {
             return;
         }
-        let (cells, links) = self.grid.row_with_links(y);
-        self.scrollback.push_back(GridRow { cells, links });
-        if self.scrollback.len() > SCROLLBACK {
+        if self.scrollback.len() >= SCROLLBACK {
             self.scrollback.pop_front();
         }
+        self.scrollback.push_back(GridRow::compact(
+            self.grid.row_slice(y),
+            self.grid.row_links(y),
+        ));
     }
 
     fn resize(&mut self, cols: u32, rows: u32) {
@@ -753,6 +786,19 @@ impl TermView {
     pub fn size(&self) -> (u16, u16) {
         self.inner.lock().size
     }
+    #[cfg(test)]
+    pub fn history_len(&self) -> usize {
+        self.inner.lock().state.scrollback.len()
+    }
+    #[cfg(test)]
+    pub fn screen_text(&self) -> String {
+        let inner = self.inner.lock();
+        let grid = &inner.state.grid;
+        (0..grid.rows)
+            .flat_map(|y| grid.row_slice(y).iter().map(|c| c.glyph).chain([10]))
+            .filter_map(char::from_u32)
+            .collect()
+    }
     pub fn title(&self) -> String {
         self.inner.lock().state.title.clone()
     }
@@ -764,7 +810,7 @@ impl TermView {
     /// terminal give up keyboard focus and ignore keys.
     pub fn ui(&self, ui: &mut egui::Ui, rect: Rect, interactive: bool) {
         let font = theme::terminal_font();
-        let cw = ui.fonts(|f| f.glyph_width(&font, 'M'));
+        let cw = cell_width(ui, &font);
         let ch = ui.fonts(|f| f.row_height(&font)).ceil();
         let cols = ((rect.width() / cw).floor() as u16).max(10);
         let rows = ((rect.height() / ch).floor() as u16).max(3);
@@ -904,11 +950,7 @@ impl TermView {
 
         if off == 0 && st.cursor_visible {
             let cursor_line = st.grid.row_slice(st.cy);
-            // The text galley may accumulate sub-pixel glyph advances slightly
-            // differently from `cx * glyph_width` (especially at fractional
-            // display scaling). Anchor the cursor to the laid-out prefix so it
-            // cannot drift left and cover a previously typed character.
-            let cursor_x = visual_prefix_width(ui, cursor_line, st.cx as usize, &font);
+            let cursor_x = st.cx as f32 * cw;
             let cr = Rect::from_min_size(
                 rect.min + Vec2::new(cursor_x, st.cy as f32 * ch),
                 Vec2::new(cw, ch),
@@ -920,7 +962,11 @@ impl TermView {
                     .map(|c| c.glyph)
                     .unwrap_or(32);
                 if let Some(c) = char::from_u32(glyph).filter(|c| !c.is_whitespace()) {
-                    painter.text(cr.min, egui::Align2::LEFT_TOP, c, font.clone(), theme::bg());
+                    if is_cell_graphic(glyph) {
+                        paint_cell_graphic(&painter, glyph, cr, theme::bg());
+                    } else {
+                        painter.text(cr.min, egui::Align2::LEFT_TOP, c, font.clone(), theme::bg());
+                    }
                 }
             } else {
                 painter.rect_stroke(
@@ -948,23 +994,24 @@ impl TermView {
     }
 }
 
-fn visual_prefix_width(ui: &egui::Ui, line: &[Cell], cells: usize, font: &egui::FontId) -> f32 {
-    let text: String = line
-        .iter()
-        .take(cells)
-        .filter(|cell| cell.width != 0)
-        .map(|cell| {
-            char::from_u32(cell.glyph)
-                .filter(|c| *c != '\0')
-                .unwrap_or(' ')
-        })
-        .collect();
-    ui.fonts(|fonts| {
-        fonts
-            .layout_no_wrap(text, font.clone(), Color32::WHITE)
-            .size()
-            .x
-    })
+/// Width of one terminal column. Egui snaps the pen to a whole pixel after
+/// every glyph, so the grid must use the same snapped advance; the font's raw
+/// advance would drift away from the text across a row.
+fn cell_width(ui: &egui::Ui, font: &egui::FontId) -> f32 {
+    let ppp = ui.ctx().pixels_per_point();
+    let advance = ui.fonts(|f| f.glyph_width(font, 'M'));
+    (advance * ppp).round().max(1.0) / ppp
+}
+
+/// Whether egui will advance exactly `cells` columns for this character.
+/// Fallback-font symbols and wide characters often do not.
+fn fits_cells(ui: &egui::Ui, font: &egui::FontId, c: char, cells: u8, cw: f32) -> bool {
+    if c.is_ascii() {
+        return cells == 1;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let advance = (ui.fonts(|f| f.glyph_width(font, c)) * ppp).round();
+    advance == (cells as f32 * cw * ppp).round()
 }
 
 fn paint_row(
@@ -978,17 +1025,7 @@ fn paint_row(
     font: &egui::FontId,
 ) {
     // trim trailing default blanks so empty rows cost nothing
-    let end = line
-        .iter()
-        .enumerate()
-        .rposition(|(index, c)| {
-            !(c.bg == DEF_BG
-                && c.attrs == 0
-                && links.get(index).copied().unwrap_or(0) == 0
-                && (c.glyph == 32 || c.glyph == 0))
-        })
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let end = visible_len(line, links);
     if end == 0 {
         return;
     }
@@ -1014,8 +1051,17 @@ fn paint_row(
         }
     }
 
-    // text: one galley per row, one section per fg run
+    // text: one galley per row, one section per fg run. A glyph that does not
+    // fill its cells exactly ends the galley, so what follows stays on the grid.
     let mut job = LayoutJob::default();
+    let mut job_start = 0;
+    let flush = |job: &mut LayoutJob, column: usize| {
+        if !job.text.is_empty() {
+            let galley = ui.fonts(|f| f.layout_job(std::mem::take(job)));
+            let x = column as f32 * cw;
+            painter.galley(origin + Vec2::new(x, 0.0), galley, theme::fg());
+        }
+    };
     let mut x = 0;
     let mut buf = String::new();
     while x < line.len() {
@@ -1030,7 +1076,8 @@ fn paint_row(
         }
         let linked = links.get(x).copied().unwrap_or(0) != 0;
         buf.clear();
-        while x < line.len() {
+        let mut off_grid = false;
+        while x < line.len() && !off_grid {
             let current = line[x];
             let current_fg = effective_colors(&current).0;
             let current_hidden = current.attrs & ATTR_HIDDEN != 0
@@ -1045,9 +1092,21 @@ fn paint_row(
                 break;
             }
             if current.width != 0 {
-                let c = char::from_u32(current.glyph)
-                    .filter(|c| *c != '\0')
-                    .unwrap_or(' ');
+                let c = if is_cell_graphic(current.glyph) {
+                    ' '
+                } else {
+                    char::from_u32(current.glyph)
+                        .filter(|c| *c != '\0')
+                        .unwrap_or(' ')
+                };
+                if !fits_cells(ui, font, c, current.width, cw) {
+                    if x > job_start && !(buf.is_empty() && job.text.is_empty()) {
+                        // Finish the text before this glyph first; the outer
+                        // loop then restarts here with an empty galley.
+                        break;
+                    }
+                    off_grid = true;
+                }
                 buf.push(c);
             }
             x += 1;
@@ -1083,13 +1142,135 @@ fn paint_row(
                 ..Default::default()
             },
         );
+        let breaks_here = line.get(x).is_some_and(|next| {
+            next.width != 0
+                && !is_cell_graphic(next.glyph)
+                && char::from_u32(next.glyph)
+                    .filter(|c| *c != '\0')
+                    .is_some_and(|c| !fits_cells(ui, font, c, next.width, cw))
+        });
+        if off_grid || breaks_here {
+            flush(&mut job, job_start);
+            // Skip the blank half of a wide character.
+            while line.get(x).is_some_and(|next| next.width == 0) {
+                x += 1;
+            }
+            job_start = x;
+        }
     }
-    let galley = ui.fonts(|f| f.layout_job(job));
-    painter.galley(origin, galley, theme::fg());
+    flush(&mut job, job_start);
+
+    for (column, cell) in line.iter().enumerate() {
+        if cell.width == 0 || !is_cell_graphic(cell.glyph) || cell.attrs & ATTR_HIDDEN != 0 {
+            continue;
+        }
+        if cell.attrs & ATTR_BLINK != 0 && ui.input(|i| (i.time * 2.0) as u64 % 2 != 0) {
+            continue;
+        }
+        let fg = effective_colors(cell).0;
+        let mut color = palette(if cell.attrs & ATTR_BOLD != 0 && fg < 8 {
+            fg + 8
+        } else {
+            fg
+        });
+        if cell.attrs & ATTR_DIM != 0 {
+            color = color.gamma_multiply(0.6);
+        }
+        paint_cell_graphic(
+            painter,
+            cell.glyph,
+            Rect::from_min_size(
+                origin + Vec2::new(column as f32 * cw, 0.0),
+                Vec2::new(cw, ch),
+            ),
+            color,
+        );
+    }
 
     // Egui has a native single underline only. Draw double and curly variants
     // against cell coordinates so their style remains stable for wide glyphs.
     paint_styled_underlines(painter, line, origin, cw, ch);
+}
+
+fn is_cell_graphic(glyph: u32) -> bool {
+    matches!(glyph, 0x2580..=0x259f | 0x2800..=0x28ff)
+}
+
+/// Braille dots and block elements use exact cell geometry, independent of font coverage.
+fn paint_cell_graphic(painter: &egui::Painter, glyph: u32, cell: Rect, color: Color32) {
+    if (0x2800..=0x28ff).contains(&glyph) {
+        let mask = glyph - 0x2800;
+        let radius = (cell.width() / 4.0).min(cell.height() / 8.0) * 0.72;
+        for (bit, column, row) in [
+            (0, 0, 0),
+            (1, 0, 1),
+            (2, 0, 2),
+            (3, 1, 0),
+            (4, 1, 1),
+            (5, 1, 2),
+            (6, 0, 3),
+            (7, 1, 3),
+        ] {
+            if mask & (1 << bit) != 0 {
+                painter.circle_filled(
+                    cell.min
+                        + Vec2::new(
+                            cell.width() * (0.25 + column as f32 * 0.5),
+                            cell.height() * (0.125 + row as f32 * 0.25),
+                        ),
+                    radius,
+                    color,
+                );
+            }
+        }
+        return;
+    }
+    let fill = |x: f32, y: f32, width: f32, height: f32, tint| {
+        painter.rect_filled(
+            Rect::from_min_size(
+                cell.min + cell.size() * Vec2::new(x, y),
+                cell.size() * Vec2::new(width, height),
+            ),
+            Rounding::ZERO,
+            tint,
+        );
+    };
+    match glyph {
+        0x2580 => fill(0.0, 0.0, 1.0, 0.5, color),
+        0x2581..=0x2588 => {
+            let height = (glyph - 0x2580) as f32 / 8.0;
+            fill(0.0, 1.0 - height, 1.0, height, color);
+        }
+        0x2589..=0x258f => fill(0.0, 0.0, (0x2590 - glyph) as f32 / 8.0, 1.0, color),
+        0x2590 => fill(0.5, 0.0, 0.5, 1.0, color),
+        0x2591..=0x2593 => fill(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            color.gamma_multiply((glyph - 0x2590) as f32 / 4.0),
+        ),
+        0x2594 => fill(0.0, 0.0, 1.0, 0.125, color),
+        0x2595 => fill(0.875, 0.0, 0.125, 1.0, color),
+        0x2596..=0x259f => {
+            // Bits run upper-left, upper-right, lower-left, lower-right.
+            let mask = [
+                0b0100, 0b1000, 0b0001, 0b1101, 0b1001, 0b0111, 0b1011, 0b0010, 0b0110, 0b1110,
+            ][(glyph - 0x2596) as usize];
+            for bit in 0..4 {
+                if mask & (1 << bit) != 0 {
+                    fill(
+                        (bit % 2) as f32 * 0.5,
+                        (bit / 2) as f32 * 0.5,
+                        0.5,
+                        0.5,
+                        color,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn effective_colors(cell: &Cell) -> (u16, u16) {
@@ -1475,5 +1656,207 @@ mod tests {
         assert!(row[..5].iter().all(|cell| cell.attrs & ATTR_BOLD == 0));
         assert!(row[5..9].iter().all(|cell| cell.attrs & ATTR_BOLD != 0));
         assert!(row[9..15].iter().all(|cell| cell.attrs & ATTR_BOLD == 0));
+    }
+
+    #[test]
+    fn scrollback_drops_only_invisible_cells() {
+        let terminal = TermView::new();
+        let mut inner = terminal.inner.lock();
+        let state = &mut inner.state;
+        let put = |state: &mut TermState, x, cell, link| state.grid.set_with_link(x, 0, cell, link);
+        let blank = Cell::default();
+
+        state.push_scrollback(0);
+        assert!(state.scrollback[0].cells.is_empty());
+
+        put(state, 4, Cell { glyph: 'x' as u32, ..blank }, 0);
+        state.push_scrollback(0);
+        let row = &state.scrollback[1];
+        assert_eq!((row.cells.len(), row.links.len()), (5, 0));
+        assert_eq!(row.cells[4].glyph, 'x' as u32);
+
+        // Coloured or styled blanks and hyperlinks still paint, so they stay.
+        put(state, 9, Cell { bg: 1, ..blank }, 0);
+        state.push_scrollback(0);
+        assert_eq!(state.scrollback[2].cells.len(), 10);
+        put(state, 19, blank, 7);
+        state.push_scrollback(0);
+        let row = &state.scrollback[3];
+        assert_eq!((row.cells.len(), row.links[19]), (20, 7));
+
+        for _ in 0..SCROLLBACK + 10 {
+            state.push_scrollback(0);
+        }
+        assert_eq!(state.scrollback.len(), SCROLLBACK);
+    }
+
+    #[test]
+    fn text_and_graphics_share_one_grid() {
+        let ctx = egui::Context::default();
+        crate::theme::set_terminal_font(&ctx, None);
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(ppp);
+            let terminal = TermView::new();
+            let mut cw = 0.0;
+            let mut draw = || {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1800.0, 600.0))),
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            cw = cell_width(ui, &theme::terminal_font());
+                            terminal.ui(ui, ui.max_rect(), true);
+                        });
+                })
+            };
+            draw();
+            let _ = draw();
+            // Wide and fallback glyphs early in the row must not move the rest.
+            terminal.feed("\x1b[2;1H\u{754c}\u{1f600}\u{25bc}\u{21b5}\x1b[2;150HX".as_bytes());
+            terminal.feed("\x1b[1;1H".as_bytes());
+            terminal.feed("a".repeat(150).as_bytes());
+            let output = draw();
+            let mut seen = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    for glyph in &text.galley.rows[0].glyphs {
+                        seen.push((glyph.chr, text.pos.x + glyph.pos.x));
+                    }
+                }
+            }
+            let column = |chr, col: usize| {
+                let want = col as f32 * cw;
+                assert!(
+                    seen.iter().any(|(c, x)| *c == chr && (x - want).abs() < 0.51 / ppp),
+                    "{chr:?} is off the grid at scale {ppp}"
+                );
+            };
+            column('a', 149);
+            column('X', 149);
+            column('\u{754c}', 0);
+            column('\u{25bc}', 4);
+        }
+    }
+
+    #[test]
+    fn scrolled_back_history_is_still_drawn() {
+        let terminal = TermView::new();
+        for i in 0..200 {
+            terminal.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let ctx = egui::Context::default();
+        crate::theme::set_terminal_font(&ctx, None);
+        let draw = || {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0));
+                    terminal.ui(ui, rect, true);
+                });
+            });
+            let mut lines = Vec::new();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    lines.push(text.galley.job.text.clone());
+                }
+            }
+            lines
+        };
+        assert!(draw().contains(&"line 199".to_string()));
+        terminal.inner.lock().view_offset = usize::MAX;
+        let lines = draw();
+        assert!(lines.contains(&"line 0".to_string()), "{lines:?}");
+        assert!(lines.contains(&"line 5".to_string()));
+        assert!(!lines.contains(&"line 199".to_string()));
+    }
+
+    #[test]
+    fn braille_masks_have_the_correct_dots_and_stay_inside_one_cell() {
+        let ctx = egui::Context::default();
+        let cell = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(8.0, 16.0));
+        for mask in 0u32..=255 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_cell_graphic(&painter, 0x2800 + mask, cell, Color32::WHITE);
+            });
+            assert_eq!(output.shapes.len(), mask.count_ones() as usize);
+            for shape in &output.shapes {
+                let egui::Shape::Circle(circle) = &shape.shape else {
+                    panic!("Braille must use native dots")
+                };
+                assert!(cell.contains_rect(shape.shape.visual_bounding_rect()));
+                if mask == 0x40 {
+                    assert_eq!(circle.center, Pos2::new(12.0, 34.0));
+                }
+                if mask == 0x80 {
+                    assert_eq!(circle.center, Pos2::new(16.0, 34.0));
+                }
+            }
+        }
+        let terminal = TermView::new();
+        terminal.feed("A⣿⠁⡀⢀Z".as_bytes());
+        let inner = terminal.inner.lock();
+        assert_eq!(inner.state.cx, 6);
+        let row = inner.state.grid.row_slice(0);
+        assert!(row[..6].iter().all(|cell| cell.width == 1));
+        assert_eq!(row[4].glyph, 0x2880);
+    }
+
+    #[test]
+    fn graph_characters_reserve_cell_width_without_font_fallback() {
+        let ctx = egui::Context::default();
+        let line = [
+            Cell {
+                glyph: 0x28ff,
+                fg: 2,
+                bg: DEF_BG,
+                attrs: 0,
+                width: 1,
+                ..Default::default()
+            },
+            Cell {
+                glyph: 0x2588,
+                fg: 2,
+                bg: DEF_BG,
+                attrs: 0,
+                width: 1,
+                ..Default::default()
+            },
+        ];
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let font = egui::FontId::monospace(12.0);
+                paint_row(
+                    ui.painter(),
+                    ui,
+                    &line,
+                    &[],
+                    Pos2::new(30.0, 30.0),
+                    8.0,
+                    16.0,
+                    &font,
+                );
+            });
+        });
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, egui::Shape::Circle(_)))
+                .count(),
+            8
+        );
+        for shape in output.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                assert!(!text
+                    .galley
+                    .job
+                    .text
+                    .chars()
+                    .any(|c| is_cell_graphic(c as u32)));
+            }
+        }
     }
 }

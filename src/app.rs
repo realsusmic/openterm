@@ -26,6 +26,7 @@ mod connection_ui;
 mod file_picker;
 mod files;
 mod menus;
+mod monitoring;
 mod sessions;
 mod settings_ui;
 mod sidebar;
@@ -71,10 +72,11 @@ impl Backend {
             Self::Ssh(s) => s.resize(c, r),
         }
     }
-    fn drain(&self) -> (Vec<u8>, Option<String>) {
+    /// Why the backend stopped, once it has.
+    fn ended(&self) -> Option<String> {
         match self {
-            Self::Local(p) => (p.drain(), None),
-            Self::Ssh(s) => s.drain(),
+            Self::Local(_) => None,
+            Self::Ssh(s) => s.ended(),
         }
     }
     fn sftp(&self) -> Option<SftpHandle> {
@@ -92,7 +94,7 @@ struct Session {
     backend: Option<Backend>, // local shells spawn lazily once the real size is known
     connection_error: Option<String>,
     launch: Option<(String, Vec<String>)>,
-    term: TermView,
+    term: std::sync::Arc<TermView>,
     remote_tree: Option<RemoteNode>,
     hostname: String,
     platform: String,
@@ -238,11 +240,11 @@ struct PendingRemote {
 struct PendingRemoteFile {
     session_id: u64,
     path: String,
-    rx: mpsc::Receiver<AppResult<Vec<u8>>>,
+    rx: mpsc::Receiver<AppResult<crate::media::FileContent>>,
 }
 struct PendingLocalFile {
     path: PathBuf,
-    rx: mpsc::Receiver<AppResult<Vec<u8>>>,
+    rx: mpsc::Receiver<AppResult<crate::media::FileContent>>,
 }
 struct PendingRemoteWrite {
     session_id: u64,
@@ -454,10 +456,12 @@ enum Act {
     RefreshTree,
     ToggleEditor,
     Info,
+    OsRelease,
     OpenModal,
     CloseModal,
     OpenSettings,
     CloseSettings,
+    SaveSettings,
     SetTheme(ThemeMode),
     SetTerminalFont(Option<String>),
     SetDefaultShell(TerminalKind),
@@ -515,6 +519,7 @@ pub struct OpenTerm {
     modal: bool,
     settings_tab: SettingsTab,
     settings: Settings,
+    settings_error: Option<String>,
     terminal_fonts: TerminalFonts,
     available_terminals: Vec<TerminalKind>,
     form: SshForm,
@@ -537,18 +542,22 @@ pub struct OpenTerm {
     vault_ui: VaultState,
     window_maximized: bool,
     resize_overlay: ResizeOverlay,
+    monitoring: monitoring::Monitoring,
 }
 
 impl OpenTerm {
-    pub fn new(cc: &eframe::CreationContext, mut settings: Settings) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext,
+        mut settings: Settings,
+        settings_error: Option<String>,
+    ) -> Self {
         wake::set(cc.egui_ctx.clone());
         let available_terminals = available_terminals();
         let default_terminal = resolved_terminal(&settings.default_shell, &available_terminals);
-        if !available_terminals.is_empty()
-            && settings.default_shell != default_terminal.setting_id()
-        {
+        let settings_changed = !available_terminals.is_empty()
+            && settings.default_shell != default_terminal.setting_id();
+        if settings_changed {
             settings.default_shell = default_terminal.setting_id().into();
-            let _ = settings.save();
         }
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let vault = Vault::load().ok().flatten();
@@ -583,6 +592,7 @@ impl OpenTerm {
             modal: false,
             settings_tab: SettingsTab::Closed,
             settings,
+            settings_error,
             terminal_fonts: TerminalFonts::scan(cc.egui_ctx.clone()),
             available_terminals,
             form: SshForm {
@@ -608,7 +618,11 @@ impl OpenTerm {
             vault_ui,
             window_maximized: false,
             resize_overlay: ResizeOverlay::default(),
+            monitoring: monitoring::Monitoring::new(cc.egui_ctx.clone()),
         };
+        if settings_changed && app.settings_error.is_none() {
+            app.save_settings(&cc.egui_ctx);
+        }
         if let Some(v) = &mut app.vault {
             if v.mode() == VaultMode::Os {
                 match v.unlock(None) {
@@ -643,6 +657,18 @@ impl OpenTerm {
         self.flash = Some((msg.into(), err, ctx.input(|i| i.time) + 4.0));
     }
 
+    fn save_settings(&mut self, ctx: &egui::Context) {
+        self.settings_error = match self.settings.save() {
+            Ok(()) => None,
+            Err(error) => {
+                let message = format!("Couldn't save settings: {error:#}");
+                log::error!("{message}");
+                self.say(ctx, &message, true);
+                Some(message)
+            }
+        };
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::CTRL, Key::T) {
@@ -665,7 +691,20 @@ impl OpenTerm {
 
 // ───────────────────────────── frame loop ─────────────────────────────
 
+/// Windows gives a minimized borderless window a tiny placeholder size. Laying
+/// out at that size would shrink the terminal and cut off its text, so let egui
+/// keep the last real size instead.
+fn ignore_minimized_size(input: &mut egui::RawInput) {
+    if input.viewport().minimized == Some(true) {
+        input.screen_rect = None;
+    }
+}
+
 impl eframe::App for OpenTerm {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        ignore_minimized_size(input);
+    }
+
     fn persist_egui_memory(&self) -> bool {
         false
     }
@@ -726,11 +765,12 @@ impl eframe::App for OpenTerm {
         self.poll_remote_writes(ctx);
         self.poll_transfer(ctx);
         self.poll_device_info();
+        self.poll_metrics(ctx);
         self.shortcuts(ctx, &mut acts);
         self.pump(ctx);
 
         titlebar(ctx, self, &mut acts);
-        statusbar(ctx, self);
+        statusbar(ctx, self, &mut acts);
         sidebar(ctx, self, &mut acts);
         workspace(ctx, self, &mut acts);
         if let Some(save) = self.editor.take_remote_save() {
@@ -809,5 +849,42 @@ mod tests {
         assert_eq!(platform_label("Linux"), "Linux");
         assert_eq!(platform_label("Windows_NT"), "Windows");
         assert_eq!(platform_label("Darwin"), "macOS");
+    }
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::*;
+
+    #[test]
+    fn minimizing_keeps_the_terminal_size_and_text() {
+        let term = TermView::new();
+        let ctx = egui::Context::default();
+        crate::theme::set_terminal_font(&ctx, None);
+        let frame = |size: egui::Vec2, minimized: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .minimized = Some(minimized);
+            ignore_minimized_size(&mut input);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    term.ui(ui, ui.max_rect(), true);
+                });
+            });
+            term.size()
+        };
+        let full = frame(vec2(1000.0, 640.0), false);
+        term.feed(b"a line that is much longer than ten columns");
+        assert_eq!(frame(vec2(160.0, 28.0), true), full);
+        assert_eq!(frame(vec2(1000.0, 640.0), false), full);
+        assert!(term.screen_text().contains("much longer than ten columns"));
+        // Real resizes still apply.
+        assert!(frame(vec2(800.0, 500.0), false).0 < full.0);
     }
 }

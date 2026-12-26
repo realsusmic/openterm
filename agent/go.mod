@@ -3,6 +3,7 @@ module github.com/realsusmic/openterm/agent
 go 1.25.0
 
 require (
+	github.com/ebitengine/purego v0.9.1
 	github.com/pkg/sftp v1.13.6
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	golang.org/x/crypto v0.28.0

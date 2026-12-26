@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.susmic.openterm</id>
+  <name>OpenTerm</name>
+  <summary>A native terminal with SSH, SFTP, and an integrated file editor</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="dev.susmic"><name>Susmic</name></developer>
+  <description>
+    <p>OpenTerm combines local terminal sessions, SSH connections, SFTP transfers,
+    an integrated editor, and device monitoring in a native workspace.</p>
+    <p>Local terminal sessions run on your host. Connection passwords are kept
+    in an encrypted vault, with optional unlocking through the OS credential store.</p>
+  </description>
+  <launchable type="desktop-id">dev.susmic.openterm.desktop</launchable>
+  <url type="homepage">https://github.com/realsusmic/openterm</url>
+  <url type="bugtracker">https://github.com/realsusmic/openterm/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.2.0" date="2026-12-22"/></releases>
+</component>

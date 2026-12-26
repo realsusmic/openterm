@@ -18,6 +18,7 @@ pub struct OpenFile {
     read_only: bool,
     large: bool,
     hex_data: Option<Vec<u8>>,
+    media: Option<crate::media::MediaView>,
     lang: String,
     remote: Option<RemoteFile>,
 }
@@ -85,6 +86,7 @@ impl Editor {
             read_only: false,
             large,
             hex_data: None,
+            media: None,
             lang: lang_for(path),
             remote: None,
         });
@@ -123,6 +125,7 @@ impl Editor {
             read_only: false,
             large,
             hex_data: None,
+            media: None,
             lang: lang_for(Path::new(remote_path)),
             remote: Some(RemoteFile {
                 session_id,
@@ -136,6 +139,7 @@ impl Editor {
     pub fn open_hex_bytes(&mut self, path: &Path, bytes: Vec<u8>) {
         if let Some(i) = self.files.iter().position(|file| file.path == path) {
             self.files[i].hex_data = Some(bytes);
+            self.files[i].media = None;
             self.files[i].text.clear();
             self.files[i].read_only = true;
             self.files[i].dirty = false;
@@ -155,7 +159,36 @@ impl Editor {
             read_only: true,
             large: bytes.len() as u64 > LARGE_FILE_THRESHOLD,
             hex_data: Some(bytes),
+            media: None,
             lang: "txt".into(),
+            remote: None,
+        });
+        self.active = Some(self.files.len() - 1);
+    }
+
+    pub fn open_media(
+        &mut self,
+        path: &Path,
+        display_name: String,
+        media: crate::media::MediaView,
+    ) {
+        if let Some(index) = self.files.iter().position(|file| file.path == path) {
+            if self.files[index].media.is_some() {
+                self.files[index].media = Some(media);
+            }
+            self.active = Some(index);
+            return;
+        }
+        self.files.push(OpenFile {
+            path: path.to_owned(),
+            display_name,
+            text: String::new(),
+            dirty: false,
+            read_only: true,
+            large: false,
+            hex_data: None,
+            media: Some(media),
+            lang: String::new(),
             remote: None,
         });
         self.active = Some(self.files.len() - 1);
@@ -172,6 +205,9 @@ impl Editor {
 
     fn save(&mut self, i: usize) -> Flash {
         let f = &mut self.files[i];
+        if f.read_only {
+            return None;
+        }
         let name = f.display_name.clone();
         if let Some(remote) = &f.remote {
             self.remote_save = Some(RemoteSave {
@@ -320,6 +356,11 @@ impl Editor {
             return flash;
         };
 
+        if let Some(media) = &mut self.files[idx].media {
+            self.menu_command = None;
+            ui.push_id(("media", idx), |ui| media.ui(ui));
+            return flash;
+        }
         let id = Id::new(("editor_text", &self.files[idx].path));
         if let Some(command) = self.menu_command.take() {
             ui.memory_mut(|memory| memory.request_focus(id));
@@ -497,6 +538,22 @@ fn lang_for(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_tabs_cannot_overwrite_the_source_file() {
+        let bytes = b"original media bytes".to_vec();
+        let path =
+            std::env::temp_dir().join(format!("openterm-media-test-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        let media = crate::media::MediaView::new(path.clone()).unwrap();
+        let mut editor = Editor::default();
+        editor.open_media(&path, "test.png".into(), media);
+        assert!(!editor.has_editable_file());
+        assert!(editor.save(0).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(path).unwrap();
+        assert!(editor.take_remote_save().is_none());
+    }
 
     #[test]
     fn remote_file_is_editable_and_generates_save_request() {

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-const AGENT_PROTOCOL_VERSION: u32 = 5;
+const AGENT_PROTOCOL_VERSION: u32 = 6;
 const MAX_EDITOR_PAYLOAD: usize = 272 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -139,6 +139,8 @@ pub struct AgentMsg {
     pub hostname: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<crate::monitoring::RawMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -568,6 +570,21 @@ impl Agent {
         Ok(reply.message.unwrap_or_else(|| "sync complete".into()))
     }
 
+    pub fn device_metrics(&self, session: &str) -> Result<crate::monitoring::RawMetrics> {
+        let reply = self.request(
+            AgentMsg {
+                op: Some("device_metrics".into()),
+                session: Some(session.into()),
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+            "host monitoring",
+        )?;
+        reply
+            .metrics
+            .ok_or_else(|| anyhow!("host metrics were not returned"))
+    }
+
     pub fn device_info(&self, session: &str) -> Result<DeviceInfo> {
         let id = uuid::Uuid::new_v4().to_string();
         let rx = self.subscribe();
@@ -601,9 +618,10 @@ impl Agent {
             }
         }
     }
-    pub fn decode_data(&self, m: &AgentMsg) -> Option<Vec<u8>> {
-        m.data.as_ref().and_then(|d| B64.decode(d).ok())
-    }
+}
+
+pub fn decode_data(m: &AgentMsg) -> Option<Vec<u8>> {
+    m.data.as_ref().and_then(|d| B64.decode(d).ok())
 }
 
 fn capture_stderr(stderr: ChildStderr, last_stderr: Arc<Mutex<Option<String>>>) {

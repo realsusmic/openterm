@@ -2,6 +2,9 @@
 /target/
 /dist/
 /releases/*.zip
+/releases/*.flatpak
+/releases/SHA256SUMS*
+/.flatpak-builder/
 /agent/otm-agent
 /agent/otm-agent.exe
 /native/*.o

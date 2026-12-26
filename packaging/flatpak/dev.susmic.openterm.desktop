@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenTerm
+Comment=Terminal, SSH, SFTP, and file editor
+Exec=openterm
+Icon=dev.susmic.openterm
+Terminal=false
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;ssh;sftp;shell;
+StartupNotify=true
+StartupWMClass=dev.susmic.openterm

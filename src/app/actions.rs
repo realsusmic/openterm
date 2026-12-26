@@ -112,32 +112,18 @@ impl OpenTerm {
             Act::RefreshTree => self.tree.refresh(),
             Act::ToggleEditor => self.show_editor = !self.show_editor,
             Act::Info => {
-                let command = self.active_session().map(|s| {
-                    (
-                        system_info::command(&s.platform, &s.shell),
-                        s.backend.is_some(),
-                    )
-                });
+                let command = self
+                    .active_session()
+                    .map(|s| system_info::command(&s.platform, &s.shell));
+                self.run_in_session(ctx, command, "Info");
+            }
+            Act::OsRelease => {
+                let command = self
+                    .active_session()
+                    .map(|s| system_info::os_release_command(&s.platform));
                 match command {
-                    Some((command, true)) => {
-                        if let Some(backend) =
-                            self.active_session().and_then(|s| s.backend.as_ref())
-                        {
-                            if let Err(error) = backend.write(format!("{command}\r").as_bytes()) {
-                                self.say(ctx, format!("{error:#}"), true);
-                            }
-                        }
-                    }
-                    Some((_, false)) => {
-                        if self
-                            .active_session()
-                            .is_some_and(|session| session.connection_error.is_some())
-                        {
-                            self.say(ctx, "Reconnect the SSH session to run Info", true);
-                        } else {
-                            self.say(ctx, "shell is still starting…", false);
-                        }
-                    }
+                    Some(Some(command)) => self.run_in_session(ctx, Some(command), "OS info"),
+                    Some(None) => self.say(ctx, "unknown platform for this session", true),
                     None => self.say(ctx, "open a terminal session first", true),
                 }
             }
@@ -164,12 +150,11 @@ impl OpenTerm {
                 }
                 self.settings_tab = SettingsTab::Closed;
             }
+            Act::SaveSettings => self.save_settings(ctx),
             Act::SetTheme(mode) => {
                 self.settings.theme = mode;
                 theme::apply(ctx, mode);
-                if let Err(error) = self.settings.save() {
-                    self.say(ctx, format!("couldn't save settings: {error}"), true);
-                }
+                self.save_settings(ctx);
             }
             Act::SetDefaultShell(terminal) => {
                 if !self.available_terminals.contains(&terminal) {
@@ -177,9 +162,7 @@ impl OpenTerm {
                     return;
                 }
                 self.settings.default_shell = terminal.setting_id().into();
-                if let Err(error) = self.settings.save() {
-                    self.say(ctx, format!("couldn't save settings: {error}"), true);
-                }
+                self.save_settings(ctx);
             }
             Act::SetTerminalFont(family) => {
                 let font = match family
@@ -195,16 +178,12 @@ impl OpenTerm {
                 };
                 theme::set_terminal_font(ctx, font);
                 self.settings.terminal_font = family;
-                if let Err(error) = self.settings.save() {
-                    self.say(ctx, format!("couldn't save settings: {error}"), true);
-                }
+                self.save_settings(ctx);
             }
             Act::SetVaultGrace(value, unit) => {
                 self.settings.vault_grace_unit = unit;
                 self.settings.vault_grace_value = value.max(1).min(unit.max_value());
-                if let Err(error) = self.settings.save() {
-                    self.say(ctx, format!("couldn't save settings: {error}"), true);
-                }
+                self.save_settings(ctx);
                 let remember_result = self.vault.as_mut().and_then(|vault| {
                     (vault.mode() == VaultMode::Password && vault.is_unlocked())
                         .then(|| vault.remember_for(self.settings.vault_grace_seconds()))
@@ -984,4 +963,35 @@ impl OpenTerm {
             }
         }
     }
+
+    /// Type a command into the active session, as if the user had entered it.
+    ///
+    /// `command` is `None` when there is no session at all; the rest of the
+    /// states (shell still starting, SSH dropped) each get their own note.
+    fn run_in_session(&mut self, ctx: &egui::Context, command: Option<&str>, label: &str) {
+        let Some(command) = command else {
+            self.say(ctx, "open a terminal session first", true);
+            return;
+        };
+        let ready = self
+            .active_session()
+            .is_some_and(|session| session.backend.is_some());
+        if !ready {
+            if self
+                .active_session()
+                .is_some_and(|session| session.connection_error.is_some())
+            {
+                self.say(ctx, format!("Reconnect the SSH session to run {label}"), true);
+            } else {
+                self.say(ctx, "shell is still starting…", false);
+            }
+            return;
+        }
+        if let Some(backend) = self.active_session().and_then(|s| s.backend.as_ref()) {
+            if let Err(error) = backend.write(format!("{command}\r").as_bytes()) {
+                self.say(ctx, format!("{error:#}"), true);
+            }
+        }
+    }
+
 }

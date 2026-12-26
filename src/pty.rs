@@ -1,20 +1,20 @@
 //! local pty backend (ConPTY on windows, openpty on unix) via portable-pty.
 
+use crate::term::TermView;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 pub struct LocalPty {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
-    rx: Receiver<Vec<u8>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
 }
 
-struct ReaderDone(Sender<Vec<u8>>);
+struct ReaderDone(Arc<TermView>);
 
 impl Drop for ReaderDone {
     fn drop(&mut self) {
@@ -23,7 +23,7 @@ impl Drop for ReaderDone {
         } else {
             b"\r\n\x1b[90m[process exited]\x1b[0m\r\n"
         };
-        let _ = self.0.send(message.to_vec());
+        self.0.feed(message);
         crate::wake::poke();
     }
 }
@@ -32,19 +32,62 @@ impl Drop for ReaderDone {
 mod tests {
     #[test]
     fn reader_panic_still_notifies_the_terminal() {
-        let (tx, rx) = super::mpsc::channel();
+        let term = super::Arc::new(super::TermView::new());
+        let done = super::ReaderDone(term.clone());
         let reader = super::thread::spawn(move || {
-            let _done = super::ReaderDone(tx);
+            let _done = done;
             panic!("test reader panic");
         });
         assert!(reader.join().is_err());
-        let message = rx.try_recv().unwrap();
-        assert!(String::from_utf8_lossy(&message).contains("PTY reader stopped unexpectedly"));
+        assert!(term
+            .screen_text()
+            .contains("PTY reader stopped unexpectedly"));
+    }
+
+    /// Output must reach the bounded terminal history even if the UI never
+    /// draws a frame.
+    #[test]
+    fn output_is_consumed_without_ui_frames() {
+        let (program, args) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                ["/d", "/c", "for /l %i in (1,1,7000) do @echo line %i"],
+            )
+        } else {
+            ("/bin/sh", ["-e", "-c", "seq -f 'line %.0f' 1 7000"])
+        };
+        let term = super::Arc::new(super::TermView::new());
+        let args = args.map(String::from);
+        let pty = super::LocalPty::spawn_program(program, &args, 100, 30, term.clone()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while !term.screen_text().contains("line 7000") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}",
+                term.screen_text()
+            );
+            // ConPTY waits for the reply to its startup cursor query.
+            let input = term.take_input();
+            if !input.is_empty() {
+                pty.write(&input);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(term.history_len(), 5000);
     }
 }
 
 impl LocalPty {
-    pub fn spawn_program(program: &str, args: &[String], cols: u16, rows: u16) -> Result<Self> {
+    /// Output goes straight from the reader thread into `term`, whose history
+    /// is bounded. Queueing it for the next frame would grow without limit
+    /// whenever the UI stops drawing.
+    pub fn spawn_program(
+        program: &str,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+        term: Arc<TermView>,
+    ) -> Result<Self> {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -54,7 +97,22 @@ impl LocalPty {
             })
             .context("openpty failed")?;
 
-        let mut cmd = CommandBuilder::new(program);
+        let mut cmd = if cfg!(target_os = "linux") && std::env::var_os("FLATPAK_ID").is_some() {
+            // Keep the PTY here, forwarding its descriptors to the host shell.
+            // --watch-bus also ends that shell when the app disappears.
+            let mut command = CommandBuilder::new("/usr/bin/flatpak-spawn");
+            command.args([
+                "--host",
+                "--watch-bus",
+                "--env=TERM=xterm-256color",
+                "--env=COLORTERM=truecolor",
+                "--env=TERM_PROGRAM=OpenTerm",
+                program,
+            ]);
+            command
+        } else {
+            CommandBuilder::new(program)
+        };
         for arg in args {
             cmd.arg(arg);
         }
@@ -71,18 +129,15 @@ impl LocalPty {
 
         let writer = pair.master.take_writer().context("take writer")?;
         let mut reader = pair.master.try_clone_reader().context("clone reader")?;
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
         thread::spawn(move || {
-            let done = ReaderDone(tx);
+            let done = ReaderDone(term);
             let mut buf = [0u8; 16384];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if done.0.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
+                        done.0.feed(&buf[..n]);
                         crate::wake::poke();
                     }
                 }
@@ -95,7 +150,6 @@ impl LocalPty {
         Ok(Self {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
-            rx,
             killer: Some(killer),
         })
     }
@@ -113,14 +167,6 @@ impl LocalPty {
             pixel_width: 0,
             pixel_height: 0,
         });
-    }
-
-    pub fn drain(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        while let Ok(chunk) = self.rx.try_recv() {
-            out.extend_from_slice(&chunk);
-        }
-        out
     }
 }
 

@@ -1,0 +1,104 @@
+name: Build and release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release after both builds pass
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+      - name: Install Zig 0.13.0
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'zig.zip'
+          Invoke-WebRequest https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158') { throw 'Zig archive checksum mismatch' }
+          Expand-Archive $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'zig-windows-x86_64-0.13.0' >> $env:GITHUB_PATH
+      - name: Build regular
+        shell: cmd
+        run: build.bat regular
+      - name: Check Rust and Go
+        shell: pwsh
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location agent
+          go test -short ./...
+          exit $LASTEXITCODE
+      - name: Build portable
+        shell: cmd
+        run: build.bat portable
+      - name: Package only distributable files
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory releases -Force | Out-Null
+          Compress-Archive -Path dist/regular/openterm.exe,dist/regular/otm-agent.exe -DestinationPath "releases/openterm-v$version-windows-x64.zip"
+          Compress-Archive -Path dist/portable/openterm.exe,dist/portable/otm-agent.exe,dist/portable/openterm.ini -DestinationPath "releases/openterm-v$version-windows-x64-portable.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: releases/*.zip
+          if-no-files-found: error
+
+  flatpak:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+      - name: Install Flatpak build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+      - name: Build and test inside the Flatpak SDK
+        run: bash build-flatpak.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-package
+          path: releases/*.flatpak
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, flatpak]
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-package*'
+          merge-multiple: true
+          path: releases
+      - name: Publish packages and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* && "${GITHUB_REF#refs/tags/}" != "$tag" ]]; then
+            echo "Release tag does not match Cargo.toml" >&2; exit 1
+          fi
+          (cd releases && sha256sum *.zip *.flatpak > SHA256SUMS.txt)
+          gh release create "$tag" --target "$GITHUB_SHA" --title "OpenTerm $tag" --notes-file RELEASE_NOTES.md releases/*

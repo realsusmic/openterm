@@ -39,6 +39,25 @@ pub fn command(platform: &str, shell: &str) -> &'static str {
         LINUX_SCRIPT
     }
 }
+/// The command the status-bar OS button runs: a quick "what is this box?"
+/// check, native to each platform. `None` when the platform is unrecognised.
+pub fn os_release_command(platform: &str) -> Option<&'static str> {
+    let platform = platform.to_ascii_lowercase();
+
+    if platform.contains("windows") || platform.contains("mingw") || platform.contains("cygwin") {
+        Some("winver")
+    } else if platform.contains("darwin")
+        || platform.contains("macos")
+        || platform.contains("mac os")
+    {
+        Some("sw_vers")
+    } else if platform.contains("linux") {
+        Some("cat /etc/os-release")
+    } else {
+        None
+    }
+}
+
 // hey github these are not viruses fyi
 // also the amount of fucking time this fucking took ..
 // Shell is read from the live process (`ps -p $$`), not $SHELL, because $SHELL
@@ -160,6 +179,18 @@ mod tests {
             command("Windows", r"C:\Windows\System32\cmd.exe"),
             WINDOWS_CMD_SCRIPT
         );
+    }
+
+    #[test]
+    fn os_release_command_matches_the_platform() {
+        assert_eq!(os_release_command("Windows_NT"), Some("winver"));
+        assert_eq!(os_release_command("MinGW64_NT"), Some("winver"));
+        assert_eq!(os_release_command("CYGWIN_NT-10.0"), Some("winver"));
+        assert_eq!(os_release_command("Darwin"), Some("sw_vers"));
+        assert_eq!(os_release_command("macOS"), Some("sw_vers"));
+        assert_eq!(os_release_command("Linux"), Some("cat /etc/os-release"));
+        assert_eq!(os_release_command("mystery-os"), None);
+        assert_eq!(os_release_command(""), None);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::agent::{Agent, AgentMsg, AuthSpec, DeviceInfo, DirectoryListing, SyncChange};
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ fn agent() -> Result<Arc<Agent>> {
     Ok(a)
 }
 
-fn find_agent_binary() -> Result<std::path::PathBuf> {
+pub(crate) fn find_agent_binary() -> Result<std::path::PathBuf> {
     let exe = std::env::current_exe().context("locate OpenTerm executable")?;
     let name = if cfg!(windows) {
         "otm-agent.exe"
@@ -119,7 +120,10 @@ pub struct SshSession {
     pub session_id: String,
     pub channel_id: String,
     pub label: String,
-    rx: Mutex<Receiver<AgentMsg>>,
+    /// Held until `attach` hands it to the output thread.
+    rx: Mutex<Option<Receiver<AgentMsg>>>,
+    ended: Arc<Mutex<Option<String>>>,
+    closed: Arc<AtomicBool>,
 }
 
 /// Cloneable SFTP-only view of an SSH connection. It deliberately does not
@@ -182,6 +186,10 @@ impl SftpHandle {
 
     pub fn device_info(&self) -> Result<DeviceInfo> {
         self.agent.device_info(&self.session_id)
+    }
+
+    pub fn device_metrics(&self) -> Result<crate::monitoring::RawMetrics> {
+        self.agent.device_metrics(&self.session_id)
     }
 }
 
@@ -250,17 +258,19 @@ impl SshSession {
             session_id,
             channel_id,
             label: format!("ssh · {}@{}", cfg.user, cfg.host),
-            rx: Mutex::new(rx),
+            rx: Mutex::new(None),
+            ended: Arc::default(),
+            closed: Arc::default(),
         };
-        session.open_shell(cols, rows)?;
+        session.open_shell(&rx, cols, rows)?;
+        *session.rx.lock() = Some(rx);
         Ok(session)
     }
 
-    fn open_shell(&self, cols: u16, rows: u16) -> Result<()> {
+    fn open_shell(&self, rx: &Receiver<AgentMsg>, cols: u16, rows: u16) -> Result<()> {
         self.agent
             .exec_shell(&self.session_id, &self.channel_id, cols, rows)?;
         let deadline = Instant::now() + Duration::from_secs(15);
-        let rx = self.rx.lock();
         while Instant::now() < deadline {
             let Ok(msg) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             else {
@@ -294,26 +304,45 @@ impl SshSession {
             .resize(&self.channel_id, cols, rows)
             .context("resize SSH shell")
     }
-    pub fn drain(&self) -> (Vec<u8>, Option<String>) {
-        let rx = self.rx.lock();
-        let mut out = Vec::new();
-        let mut ended = None;
-        while let Ok(m) = rx.try_recv() {
-            if m.op.as_deref() == Some("agent_exit") {
-                ended.get_or_insert_with(|| m.err.unwrap_or_else(|| "SSH helper exited".into()));
-                continue;
-            }
-            if m.channel.as_deref() == Some(self.channel_id.as_str()) {
-                if let Some(error) = m.err {
-                    ended.get_or_insert(error);
-                } else if m.stream.as_deref() == Some("exit") {
-                    ended.get_or_insert_with(|| "Remote shell exited".into());
-                } else if let Some(d) = self.agent.decode_data(&m) {
-                    out.extend_from_slice(&d);
+    /// Feed shell output into `term` from a background thread, so nothing
+    /// queues up if the UI stops drawing.
+    pub fn attach(&self, term: Arc<crate::term::TermView>) {
+        let Some(rx) = self.rx.lock().take() else {
+            return;
+        };
+        let ended = self.ended.clone();
+        let closed = self.closed.clone();
+        let channel_id = self.channel_id.clone();
+        std::thread::spawn(move || {
+            while let Ok(m) = rx.recv() {
+                // `drop` sets this before asking the helper to disconnect; the
+                // helper's reply then wakes this loop.
+                if closed.load(Ordering::Acquire) {
+                    break;
                 }
+                if m.op.as_deref() == Some("agent_exit") {
+                    ended
+                        .lock()
+                        .get_or_insert_with(|| m.err.unwrap_or_else(|| "SSH helper exited".into()));
+                } else if m.channel.as_deref() == Some(channel_id.as_str()) {
+                    if let Some(error) = m.err {
+                        ended.lock().get_or_insert(error);
+                    } else if m.stream.as_deref() == Some("exit") {
+                        ended
+                            .lock()
+                            .get_or_insert_with(|| "Remote shell exited".into());
+                    } else if let Some(data) = crate::agent::decode_data(&m) {
+                        term.feed(&data);
+                    }
+                } else {
+                    continue;
+                }
+                crate::wake::poke();
             }
-        }
-        (out, ended)
+        });
+    }
+    pub fn ended(&self) -> Option<String> {
+        self.ended.lock().clone()
     }
     pub fn sftp(&self) -> SftpHandle {
         SftpHandle {
@@ -325,6 +354,7 @@ impl SshSession {
 
 impl Drop for SshSession {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         let _ = self.agent.disconnect(&self.session_id);
     }
 }

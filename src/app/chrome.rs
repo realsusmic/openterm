@@ -144,23 +144,23 @@ fn toggle_max(ctx: &egui::Context, maximized: &mut bool) {
     ctx.send_viewport_cmd(ViewportCommand::Maximized(*maximized));
 }
 
-pub(super) fn statusbar(ctx: &egui::Context, app: &OpenTerm) {
+pub(super) fn statusbar(ctx: &egui::Context, app: &OpenTerm, acts: &mut Vec<Act>) {
     egui::TopBottomPanel::bottom("ot_status")
-        .exact_height(24.0)
+        .exact_height(51.0)
         .show_separator_line(false)
         .frame(Frame::none().fill(bg2()))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
-            let p = ui.painter();
+            let p = ui.painter().clone();
             p.line_segment(
                 [rect.left_top(), rect.right_top()],
                 Stroke::new(1.0_f32, border()),
             );
-            let y = rect.center().y;
+            let y = rect.top() + 12.0;
             let mut x = rect.left() + 12.0;
             let live = app.device_live(&app.selected);
             icons::dot(
-                p,
+                &p,
                 pos2(x + 3.0, y),
                 3.0,
                 if live { signal() } else { fg_muted() },
@@ -181,6 +181,9 @@ pub(super) fn statusbar(ctx: &egui::Context, app: &OpenTerm) {
                 let (c, r) = s.term.size();
                 parts.push((format!("{c}×{r}"), false));
             }
+            let os_command = app
+                .active_session()
+                .and_then(|s| crate::system_info::os_release_command(&s.platform));
             for (i, (part, is_platform)) in parts.iter().enumerate() {
                 if i > 0 {
                     let r = p.text(
@@ -193,8 +196,37 @@ pub(super) fn statusbar(ctx: &egui::Context, app: &OpenTerm) {
                     x = r.right() + 7.0;
                 }
                 if *is_platform {
-                    icons::platform(p, pos2(x + 6.0, y), part, fg_muted());
+                    // Tapping the OS chip runs that platform's "what is this
+                    // box?" command in the active session.
+                    let width = ui.fonts(|fonts| {
+                        fonts
+                            .layout_no_wrap(part.clone(), mono(11.0), fg_muted())
+                            .size()
+                            .x
+                    });
+                    let seg = Rect::from_min_max(
+                        pos2(x - 3.0, rect.top() + 3.0),
+                        pos2(x + 15.0 + width + 3.0, rect.top() + 21.0),
+                    );
+                    let resp = ui
+                        .interact(seg, Id::new("ot_os_release"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = match os_command {
+                        Some(command) => resp.on_hover_text(command),
+                        None => resp,
+                    };
+                    if resp.hovered() {
+                        p.rect_filled(seg, Rounding::same(4.0), bg3());
+                    }
+                    let col = if resp.hovered() { fg() } else { fg_muted() };
+                    icons::platform(&p, pos2(x + 6.0, y), part, col);
                     x += 15.0;
+                    let r = p.text(pos2(x, y), egui::Align2::LEFT_CENTER, part, mono(11.0), col);
+                    x = r.right() + 7.0;
+                    if resp.clicked() {
+                        acts.push(Act::OsRelease);
+                    }
+                    continue;
                 }
                 let r = p.text(
                     pos2(x, y),
@@ -207,6 +239,8 @@ pub(super) fn statusbar(ctx: &egui::Context, app: &OpenTerm) {
             }
             let (msg, col) = match &app.flash {
                 Some((m, err, _)) => (m.clone(), if *err { red() } else { fg_dim() }),
+                None if !app.pending_remote_files.is_empty() || !app.pending_local_files.is_empty() =>
+                    ("Opening file…".to_string(), fg_dim()),
                 None => ("openterm 0.1".to_string(), fg_muted()),
             };
             p.text(
@@ -215,6 +249,11 @@ pub(super) fn statusbar(ctx: &egui::Context, app: &OpenTerm) {
                 msg,
                 sans(11.0),
                 col,
+            );
+            super::monitoring::status_metrics(
+                ui,
+                app,
+                Rect::from_min_max(pos2(rect.left(), rect.top() + 25.0), rect.max),
             );
         });
 }

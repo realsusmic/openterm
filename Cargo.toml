@@ -1,6 +1,6 @@
 [package]
 name = "openterm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "OpenTerm — native terminal + ide + ssh, polyglot (Rust/C/Zig/Go) for max efficiency"
 authors = ["Susmic"]
@@ -18,6 +18,8 @@ portable = []
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
 egui = "0.29"
 egui_extras = { version = "0.29", features = ["syntect"] }
+# Reuse eframe's image crate only for signature detection; media opens in OS apps.
+image = { version = "0.25", default-features = false }
 fontdb = "0.23"
 ab_glyph = "0.2"
 # Keep eframe persistence compatible with this crate's Rust 1.77 MSRV.
@@ -56,7 +58,7 @@ keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Memory"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 cc = "1.1"

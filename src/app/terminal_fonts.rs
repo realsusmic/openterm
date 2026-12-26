@@ -82,8 +82,8 @@ mod tests {
     #[test]
     fn selected_font_renders_in_the_terminal_family() {
         let mut db = Database::new();
-        db.load_font_data(include_bytes!("../../assets/fonts/Inter-Regular.ttf").to_vec());
-        db.load_font_data(include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../agent/fonts/Inter-Regular.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../agent/fonts/JetBrainsMono-Regular.ttf").to_vec());
         let catalog = FontCatalog::from_database(db);
         assert_eq!(catalog.names().collect::<Vec<_>>(), ["JetBrains Mono"]);
         let chosen = catalog.load("JetBrains Mono").unwrap();

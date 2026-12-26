@@ -7,9 +7,12 @@
 
 mod agent;
 mod app;
+mod crash;
 mod editor;
 mod fs_tree;
 mod icons;
+mod media;
+mod monitoring;
 mod native;
 mod pty;
 mod settings;
@@ -102,6 +105,10 @@ mod tests {
 }
 
 fn main() -> eframe::Result<()> {
+    if let Some(code) = crash::supervise() {
+        std::process::exit(code);
+    }
+    crash::install_panic_hook();
     env_logger::init();
     migrate_legacy_window_state();
 
@@ -137,18 +144,27 @@ fn main() -> eframe::Result<()> {
         stencil_buffer: 0,
         renderer: eframe::Renderer::Glow,
         persist_window: true,
-        centered: true,
+        // Centering overrides the persisted position, leaving a top gap when
+        // reopening a window that previously filled the desktop.
+        centered: false,
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "OpenTerm",
         opts,
         Box::new(|cc| {
-            let settings = settings::Settings::load_or_default();
-            let _ = settings.save();
+            let (settings, settings_error) = match settings::Settings::load_or_create() {
+                Ok(settings) => (settings, None),
+                Err(error) => {
+                    log::error!("couldn't initialize settings: {error:#}");
+                    (settings::Settings::default(), Some(format!("{error:#}")))
+                }
+            };
             theme::install(&cc.egui_ctx, settings.theme);
-            Ok(Box::new(app::OpenTerm::new(cc, settings)))
+            Ok(Box::new(app::OpenTerm::new(cc, settings, settings_error)))
         }),
-    )
+    );
+    if result.is_ok() { crash::mark_clean_shutdown(); }
+    result
 }

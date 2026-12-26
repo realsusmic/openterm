@@ -23,6 +23,13 @@ pub(super) fn settings_page(ui: &mut Ui, app: &OpenTerm, acts: &mut Vec<Act>) {
                         &app.terminal_fonts,
                         acts,
                     );
+                    if let Some(error) = &app.settings_error {
+                        ui.add_space(8.0);
+                        ui.colored_label(red(), format!("Settings aren't saved. {error}"));
+                    }
+                    if ui.button("Save settings").clicked() {
+                        acts.push(Act::SaveSettings);
+                    }
 
                     ui.add_space(14.0);
                     if super::widgets::icon_btn(ui, "Open OpenTerm on GitHub", crate::icons::github)

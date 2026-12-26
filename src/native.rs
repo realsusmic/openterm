@@ -143,16 +143,10 @@ impl Grid {
     pub fn get(&self, x: u32, y: u32) -> Option<Cell> {
         (x < self.cols && y < self.rows).then(|| self.cells[(y * self.cols + x) as usize])
     }
-    pub fn row(&self, y: u32) -> Vec<Cell> {
-        self.row_slice(y).to_vec()
-    }
     #[inline]
     pub fn row_links(&self, y: u32) -> &[u32] {
         let s = (y * self.cols) as usize;
         &self.links[s..s + self.cols as usize]
-    }
-    pub fn row_with_links(&self, y: u32) -> (Vec<Cell>, Vec<u32>) {
-        (self.row(y), self.row_links(y).to_vec())
     }
 
     pub fn scroll_up(&mut self, top: u32, bottom: u32, n: u32) {

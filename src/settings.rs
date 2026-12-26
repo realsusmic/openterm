@@ -3,7 +3,11 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,45 +82,49 @@ impl Settings {
             let dir = dirs::config_dir()
                 .context("no operating-system config directory")?
                 .join("openterm");
-            fs::create_dir_all(&dir)
-                .with_context(|| format!("create settings directory {}", dir.display()))?;
             Ok(dir.join("settings.ini"))
         }
     }
 
-    pub fn load_or_default() -> Self {
-        let Ok(path) = Self::path() else {
-            return Self::default();
-        };
-        if let Ok(data) = fs::read_to_string(&path) {
-            return Self::from_ini(&data);
-        }
+    pub fn load_or_create() -> Result<Self> {
+        Self::load_or_create_at(&Self::path()?)
+    }
 
-        // One-time compatibility with builds that wrote JSON. `main` saves the
-        // loaded value immediately, so the next launch uses INI exclusively.
-        Self::legacy_json_path()
-            .ok()
-            .and_then(|legacy| fs::read(legacy).ok())
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+    fn load_or_create_at(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(data) => Ok(Self::from_ini(&data)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let settings = Self::read_legacy(path)?;
+                settings.save_at(path)?;
+                Ok(settings)
+            }
+            Err(error) => Err(error).with_context(|| format!("read settings {}", path.display())),
+        }
+    }
+
+    fn read_legacy(path: &Path) -> Result<Self> {
+        let legacy = path.with_extension("json");
+        match fs::read(&legacy) {
+            Ok(data) => serde_json::from_slice(&data)
+                .with_context(|| format!("read legacy settings {}", legacy.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => {
+                Err(error).with_context(|| format!("read legacy settings {}", legacy.display()))
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
+        self.save_at(&Self::path()?)
+    }
+
+    fn save_at(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create settings directory {}", parent.display()))?;
         }
         fs::write(&path, self.to_ini())
             .with_context(|| format!("write settings {}", path.display()))
-    }
-
-    fn legacy_json_path() -> Result<PathBuf> {
-        Ok(Self::path()?.with_file_name(if cfg!(feature = "portable") {
-            "openterm.json"
-        } else {
-            "settings.json"
-        }))
     }
 
     fn from_ini(data: &str) -> Self {
@@ -216,6 +224,74 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("openterm-settings-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            assert_eq!(self.0.parent(), Some(std::env::temp_dir().as_path()));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn first_launch_creates_settings_directory_and_ini() {
+        let directory = TestDirectory::new();
+        for filename in ["settings.ini", "openterm.ini"] {
+            let path = directory.0.join(filename).join("config").join(filename);
+            assert!(!path.parent().unwrap().exists());
+            let settings = Settings::load_or_create_at(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), settings.to_ini());
+        }
+    }
+
+    #[test]
+    fn existing_ini_is_loaded_without_rewriting_it() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("settings.ini");
+        let original = "; keep my comment\n[appearance]\ntheme=light\n[custom]\nkeep=true\n";
+        fs::write(&path, original).unwrap();
+        assert_eq!(
+            Settings::load_or_create_at(&path).unwrap().theme,
+            ThemeMode::Light
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn legacy_json_is_migrated_before_creating_ini() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("settings.ini");
+        let legacy = path.with_extension("json");
+        fs::write(&legacy, br#"{"theme":"light","default_shell":"cmd"}"#).unwrap();
+        let settings = Settings::load_or_create_at(&path).unwrap();
+        assert_eq!(settings.theme, ThemeMode::Light);
+        assert_eq!(settings.default_shell, "cmd");
+        assert_eq!(fs::read_to_string(&path).unwrap(), settings.to_ini());
+        assert!(legacy.exists());
+    }
+
+    #[test]
+    fn inaccessible_settings_return_errors_without_overwriting() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("settings.ini");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(Settings::load_or_create_at(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+
+        let blocked = path.join("settings.ini");
+        assert!(Settings::load_or_create_at(&blocked).is_err());
+        assert!(Settings::default().save_at(&blocked).is_err());
+    }
 
     #[test]
     fn ini_round_trip() {

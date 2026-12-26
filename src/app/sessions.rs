@@ -117,7 +117,7 @@ impl OpenTerm {
             user: String::new(),
         };
         let (program, args, label) = command_for_profile(&profile)?;
-        let term = TermView::new();
+        let term = std::sync::Arc::new(TermView::new());
         let shell = terminal.shell_name().to_string();
         // splash goes in *before* the shell starts, so ConPTY (which asks where
         // the cursor is) and unix shells both put the prompt underneath it
@@ -237,7 +237,8 @@ impl OpenTerm {
         };
         let platform = profile_platform(&profile).to_string();
         let shell = profile_shell(&profile).to_string();
-        match LocalPty::spawn_program(&program, &args, 120, 34) {
+        let term = std::sync::Arc::new(TermView::new());
+        match LocalPty::spawn_program(&program, &args, 120, 34, term.clone()) {
             Ok(pty) => {
                 let terminal_key = if profile.kind == ConnectionType::Shell {
                     profile.terminal.label().to_ascii_lowercase()
@@ -268,7 +269,7 @@ impl OpenTerm {
                     backend: Some(Backend::Local(pty)),
                     connection_error: None,
                     launch: None,
-                    term: TermView::new(),
+                    term,
                     remote_tree: None,
                     hostname: if profile.host.is_empty() {
                         whoami::fallible::hostname().unwrap_or_else(|_| "localhost".into())
@@ -479,6 +480,8 @@ impl OpenTerm {
                             let id = self.next_id;
                             self.next_id += 1;
                             let sftp = sess.sftp();
+                            let term = std::sync::Arc::new(TermView::new());
+                            sess.attach(term.clone());
                             self.sessions.push(Session {
                                 id,
                                 label: p.label.clone(),
@@ -486,7 +489,7 @@ impl OpenTerm {
                                 backend: Some(Backend::Ssh(sess)),
                                 connection_error: None,
                                 launch: None,
-                                term: TermView::new(),
+                                term,
                                 remote_tree: Some(RemoteNode::root(".")),
                                 hostname: "detecting…".into(),
                                 platform: "Unknown".into(),
@@ -583,7 +586,8 @@ impl OpenTerm {
                             failed = Some(error);
                             continue;
                         };
-                        match LocalPty::spawn_program(&launch.0, &launch.1, c, r) {
+                        match LocalPty::spawn_program(&launch.0, &launch.1, c, r, s.term.clone())
+                        {
                             Ok(p) => s.backend = Some(Backend::Local(p)),
                             Err(e) => {
                                 s.term.feed(
@@ -598,10 +602,7 @@ impl OpenTerm {
                 continue;
             }
             let b = s.backend.as_ref().unwrap();
-            let (out, mut ended) = b.drain();
-            if !out.is_empty() {
-                s.term.feed(&out);
-            }
+            let mut ended = b.ended();
             if ended.is_none() {
                 let result = (|| {
                     if let Some((c, r)) = s.term.take_resize() {

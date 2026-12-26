@@ -1,8 +1,9 @@
 // otm-agent — openterm sidecar.
-// multiplexes SSH connections and serves SFTP over a local control socket.
-// one agent instance per openterm instance; rust spawns it as a child.
+// multiplexes SSH connections and serves SFTP over framed stdio.
+// It also runs in --supervise mode to monitor the main OpenTerm UI process.
+// Rust creates the SSH service lazily, independently of the crash supervisor.
 //
-// protocol (newline-delimited JSON over the control socket):
+// protocol (newline-delimited JSON control messages over stdio):
 //   -> {"op":"dial","id":"uuid","host":"...","port":22,"user":"...","auth":{...}}
 //   <- {"id":"uuid","ok":true,"session":"sid"}  OR  {"id":"uuid","ok":false,"err":"..."}
 //   -> {"op":"exec","session":"sid","cmd":"ls -la","pty":true,"cols":100,"rows":30}
@@ -26,21 +27,30 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/rand"
+	_ "embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/pkg/sftp"
 	"github.com/vmihailenco/msgpack/v5"
@@ -48,6 +58,8 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
+
+// SSH/SFTP protocol and application entry point.
 
 type Msg struct {
 	Op                string          `json:"op,omitempty"`
@@ -83,6 +95,7 @@ type Msg struct {
 	Entries           []FileEntry     `json:"entries,omitempty"`
 	Hostname          string          `json:"hostname,omitempty"`
 	Platform          string          `json:"platform,omitempty"`
+	Metrics           *DeviceMetrics  `json:"metrics,omitempty"`
 	Direction         string          `json:"direction,omitempty"`
 	Changes           []SyncChange    `json:"changes,omitempty"`
 	Raw               json.RawMessage `json:"-"`
@@ -131,6 +144,8 @@ type Session struct {
 	agentConn io.Closer
 	platform  string
 	mu        sync.Mutex
+	metricsMu sync.Mutex
+	metrics   *linuxMetricsStream
 }
 
 type Channel struct {
@@ -212,6 +227,8 @@ func (a *Agent) handle(m Msg) {
 		a.sftpWrite(m)
 	case "device_info":
 		a.deviceInfo(m)
+	case "device_metrics":
+		a.deviceMetrics(m)
 	case "sftp_get":
 		a.sftpGet(m)
 	case "sftp_put":
@@ -1238,7 +1255,7 @@ func (a *Agent) removeChannel(cid string) {
 }
 
 const (
-	agentProtocolVersion  = 5
+	agentProtocolVersion  = 6
 	maxControlFrame       = 8 * 1024 * 1024
 	maxEditorMsgpackFrame = 272 * 1024 * 1024
 	maxSecretSize         = 1024 * 1024
@@ -1334,6 +1351,17 @@ func main() {
 	if err := disableCrashDumps(); err != nil {
 		log.Fatal("disable crash dumps: ", err)
 	}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--crash-handler-version":
+			fmt.Println("openterm-crash-handler/2")
+			return
+		case "--supervise":
+			os.Exit(supervisorMain(os.Args[2:]))
+		case "--crash-report":
+			os.Exit(crashReporterMain(os.Args[2:]))
+		}
+	}
 	a := &Agent{
 		sess:     map[string]*Session{},
 		channels: map[string]channelEntry{},
@@ -1367,4 +1395,717 @@ func main() {
 		}()
 	}
 	requests.Wait()
+}
+
+// Crash supervision and diagnostic reports.
+
+const diagnosticLimit = 64 * 1024
+
+// A writer, rather than StderrPipe, lets Cmd.Wait reap the child and drain the
+// pipe together. WaitDelay handles a descendant that inherited stderr.
+type diagnosticTail struct {
+	mu        sync.Mutex
+	data      []byte
+	truncated bool
+}
+
+func (tail *diagnosticTail) Write(data []byte) (int, error) {
+	tail.mu.Lock()
+	defer tail.mu.Unlock()
+	n := len(data)
+	if len(tail.data)+n > diagnosticLimit {
+		tail.truncated = true
+	}
+	if n >= diagnosticLimit {
+		tail.data = append(tail.data[:0], data[n-diagnosticLimit:]...)
+	} else {
+		drop := len(tail.data) + n - diagnosticLimit
+		if drop > 0 {
+			tail.data = append(tail.data[:0], tail.data[drop:]...)
+		}
+		tail.data = append(tail.data, data...)
+	}
+	return n, nil
+}
+
+func (tail *diagnosticTail) text() string {
+	tail.mu.Lock()
+	defer tail.mu.Unlock()
+	text := strings.ToValidUTF8(string(tail.data), "�")
+	if tail.truncated {
+		text = "[Earlier diagnostics omitted; last 64 KiB retained.]\n" + text
+	}
+	return text
+}
+
+type supervisedExit struct {
+	started     time.Time
+	ended       time.Time
+	pid         int
+	exitCode    int
+	status      string
+	diagnostics string
+	failed      bool
+}
+
+func watchCommand(cmd *exec.Cmd) supervisedExit {
+	tail := &diagnosticTail{}
+	cmd.Stdin = nil
+	cmd.Stdout = io.Discard // Never record terminal/agent protocol contents.
+	cmd.Stderr = tail
+	cmd.WaitDelay = 2 * time.Second
+	prepareCrashCommand(cmd)
+	result := supervisedExit{started: time.Now(), exitCode: -1}
+	if err := cmd.Start(); err != nil {
+		result.status = "Could not start OpenTerm: " + err.Error()
+		result.failed = true
+	} else {
+		result.pid = cmd.Process.Pid
+		err := cmd.Wait()
+		result.exitCode = cmd.ProcessState.ExitCode()
+		result.status = cmd.ProcessState.String()
+		// ErrWaitDelay can follow a successful GUI shutdown if a descendant
+		// kept stderr open. It does not mean OpenTerm crashed.
+		result.failed = !cmd.ProcessState.Success()
+		if err != nil && !errors.Is(err, exec.ErrWaitDelay) && result.failed {
+			result.status = err.Error()
+		}
+	}
+	result.ended = time.Now()
+	result.diagnostics = tail.text()
+	return result
+}
+
+func (result supervisedExit) report(version string) string {
+	diagnostics := result.diagnostics
+	if strings.TrimSpace(diagnostics) == "" {
+		diagnostics = "No Rust diagnostics were emitted. A native exception, signal, or forced termination may not provide a Rust backtrace.\n"
+	}
+	return fmt.Sprintf("OpenTerm crash report\nVersion: %s\nPlatform: %s/%s\nProcess ID: %d\nStarted (UTC): %s\nStopped (UTC): %s\nRuntime: %s\nExit code: %d (0x%08X)\nStatus: %s\n\nDiagnostics:\n%s\n\nThis report contains process diagnostics only. Environment variables, terminal contents, and SSH authentication frames are not collected. Nothing was uploaded.\n",
+		version, runtime.GOOS, runtime.GOARCH, result.pid, result.started.UTC().Format(time.RFC3339Nano), result.ended.UTC().Format(time.RFC3339Nano), result.ended.Sub(result.started).Round(time.Millisecond), result.exitCode, uint32(result.exitCode), result.status, diagnostics)
+}
+
+func crashDirectory() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		return filepath.Join(home, "Library", "Logs", "OpenTerm"), err
+	}
+	if runtime.GOOS != "windows" {
+		state := os.Getenv("XDG_STATE_HOME")
+		if !filepath.IsAbs(state) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
+			state = filepath.Join(home, ".local", "state")
+		}
+		return filepath.Join(state, "openterm", "crashes"), nil
+	}
+	cache, err := os.UserCacheDir()
+	return filepath.Join(cache, "openterm", "crashes"), err
+}
+
+func saveCrashReport(directory, report string) (string, error) {
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(directory, "crash-"+time.Now().UTC().Format("20060102T150405.000Z")+"-*.log")
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	if _, err = io.WriteString(file, report); err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return filepath.Abs(path)
+}
+
+func persistCrashReport(directory, report string) (string, error) {
+	path, first := saveCrashReport(directory, report)
+	if first == nil {
+		return path, nil
+	}
+	// A private temporary directory remains usable when a profile is read-only.
+	fallback, err := os.MkdirTemp("", "openterm-crashes-")
+	if err != nil {
+		return "", fmt.Errorf("save crash log: %v; fallback: %w", first, err)
+	}
+	path, err = saveCrashReport(fallback, report)
+	if err != nil {
+		return "", fmt.Errorf("save crash log: %v; fallback: %w", first, err)
+	}
+	return path, nil
+}
+
+func supervisorMain(args []string) int {
+	flags := flag.NewFlagSet("OpenTerm crash supervisor", flag.ContinueOnError)
+	app := flags.String("app", "", "OpenTerm executable")
+	version := flags.String("version", "unknown", "OpenTerm version")
+	settings := flags.String("settings", "", "OpenTerm settings INI")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if !filepath.IsAbs(*app) {
+		fmt.Fprintln(os.Stderr, "supervisor requires an absolute OpenTerm path")
+		return 2
+	}
+	markerDir, err := os.MkdirTemp("", "openterm-shutdown-")
+	if err != nil {
+		emergencyCrashNotification("OpenTerm could not start crash monitoring: " + err.Error())
+		return 1
+	}
+	markerPath := filepath.Join(markerDir, "clean-exit")
+	defer os.Remove(markerDir)
+	defer os.Remove(markerPath)
+	cmd := exec.Command(*app, append([]string{"--otm-supervised", "--otm-clean-exit", markerPath}, flags.Args()...)...)
+	result := watchCommand(cmd)
+	confirmShutdown(&result, markerPath)
+	if !result.failed {
+		return 0
+	}
+	report := result.report(*version)
+	directory, err := crashDirectory()
+	if err != nil {
+		directory = filepath.Join(os.TempDir(), "openterm-crashes")
+	}
+	path, err := persistCrashReport(directory, report)
+	if err != nil {
+		message := "OpenTerm closed unexpectedly.\n\n" + result.status + "\n\nThe crash log could not be saved: " + err.Error()
+		fmt.Fprintln(os.Stderr, message)
+		emergencyCrashNotification(message)
+		return 1
+	}
+	// The reporter is another Go agent process, independent of Rust and OpenGL.
+	agent, err := os.Executable()
+	if err != nil {
+		emergencyCrashNotification("Crash log saved to: " + path)
+		return 1
+	}
+	reporter := exec.Command(agent, "--crash-report", path, "--settings", *settings)
+	prepareCrashCommand(reporter)
+	reporter.Stdout = io.Discard
+	reporter.Stderr = io.Discard
+	if err := reporter.Run(); err != nil {
+		emergencyCrashNotification("OpenTerm closed unexpectedly.\n\n" + result.status + "\n\nCrash log saved to:\n" + path)
+	}
+	return 1
+}
+
+// These are the same font files embedded by the Rust UI, kept in one place.
+//
+//go:embed fonts/Inter-Regular.ttf
+var crashInter []byte
+
+//go:embed fonts/Inter-Medium.ttf
+var crashInterMedium []byte
+
+//go:embed fonts/JetBrainsMono-Regular.ttf
+var crashMono []byte
+
+type crashPalette struct{ bg, border, fg, muted, red, button, hover uint32 }
+
+func crashColors(settings string) crashPalette {
+	p := crashPalette{0x111214, 0x2b2d32, 0xd8dbdf, 0x8a8f97, 0xd65c5c, 0x18191c, 0x1e1f23}
+	if settings == "" {
+		if dir, err := os.UserConfigDir(); err == nil {
+			settings = filepath.Join(dir, "openterm", "settings.ini")
+		}
+	}
+	f, err := os.Open(settings)
+	if err != nil {
+		return p
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
+	section := ""
+	for scanner.Scan() {
+		line := strings.ToLower(strings.TrimSpace(scanner.Text()))
+		if strings.HasPrefix(line, "[") {
+			section = line
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if ok && (section == "[appearance]" || section == "") && strings.TrimSpace(key) == "theme" && strings.Trim(strings.TrimSpace(value), "\"'") == "light" {
+			p = crashPalette{0xf0f2f5, 0xb9bfc9, 0x1d222a, 0x555d69, 0xb42f38, 0xe6e9ee, 0xdce0e6}
+		}
+	}
+	return p
+}
+func readCrashReport(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("crash log is not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 256*1024+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > 256*1024 || !bytes.HasPrefix(data, []byte("OpenTerm crash report\n")) {
+		return "", errors.New("invalid or oversized crash report")
+	}
+	return strings.ToValidUTF8(string(data), "�"), nil
+}
+func crashReporterMain(args []string) int {
+	if len(args) == 0 {
+		return 2
+	}
+	path, err := filepath.Abs(args[0])
+	if err != nil {
+		return 2
+	}
+	flags := flag.NewFlagSet("OpenTerm crash notification", flag.ContinueOnError)
+	settings := flags.String("settings", "", "settings INI")
+	if flags.Parse(args[1:]) != nil {
+		return 2
+	}
+	report, err := readCrashReport(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err = showCrashWindow(path, report, crashColors(*settings)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func confirmShutdown(result *supervisedExit, markerPath string) {
+	if result.failed {
+		return
+	}
+	marker, err := os.ReadFile(markerPath)
+	if err != nil || string(marker) != "OpenTerm clean shutdown\n" {
+		result.failed = true
+		result.status += "; normal shutdown was not confirmed (process ended or was terminated unexpectedly)"
+	}
+}
+
+// Desktop tools are optional on Unix. Always leave the actual path on stderr
+// too, so headless machines still have a useful diagnostic.
+func unixCrashNotification(message string) {
+	fmt.Fprintln(os.Stderr, message)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	var commands [][]string
+	if runtime.GOOS == "darwin" {
+		commands = [][]string{{"osascript", "-e", `on run argv`, "-e", `display alert "OpenTerm closed unexpectedly" message (item 1 of argv) as critical`, "-e", "end run", message}}
+	} else {
+		commands = [][]string{{"zenity", "--error", "--no-markup", "--title=OpenTerm closed unexpectedly", "--text=" + message}, {"kdialog", "--error", message, "--title", "OpenTerm closed unexpectedly"}, {"notify-send", "OpenTerm closed unexpectedly", message}}
+	}
+	for _, args := range commands {
+		path, err := exec.LookPath(args[0])
+		if err != nil {
+			continue
+		}
+		cmd := exec.CommandContext(ctx, path, args[1:]...)
+		if cmd.Run() == nil {
+			return
+		}
+	}
+}
+
+// Host metrics collection.
+
+type NetworkCounters struct {
+	Name        string `json:"name"`
+	Received    uint64 `json:"received"`
+	Transmitted uint64 `json:"transmitted"`
+}
+
+type DiskUsage struct {
+	Mount     string `json:"mount"`
+	Total     uint64 `json:"total"`
+	Available uint64 `json:"available"`
+}
+
+type DeviceMetrics struct {
+	CPUTotal        *uint64           `json:"cpu_total,omitempty"`
+	CPUIdle         *uint64           `json:"cpu_idle,omitempty"`
+	CPUPercent      *float32          `json:"cpu_percent,omitempty"`
+	MemoryTotal     *uint64           `json:"memory_total,omitempty"`
+	MemoryAvailable *uint64           `json:"memory_available,omitempty"`
+	Networks        []NetworkCounters `json:"networks,omitempty"`
+	Disks           []DiskUsage       `json:"disks,omitempty"`
+	Connections     *uint64           `json:"connections,omitempty"`
+}
+
+// One named Linux collector waits for requests without writing into the PTY.
+// The label is literal and silent; the 15-byte comm name also fits btop's name view.
+var linuxMetricsCommand = singleLineScript(`: "OpenTerm Metrics"
+printf '%s' OpenTermMetrics 2>/dev/null > /proc/$$/comm || :
+export LC_ALL=C
+while IFS= read -r request; do
+[ "$request" = sample ] || break
+awk '/^cpu / {t=0;for(i=2;i<=9;i++)t+=$i;printf "cpu %.0f %.0f\n",t,$5+$6}' /proc/stat 2>/dev/null
+awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2;have=1}/^MemFree:/{f=$2}/^Buffers:/{b=$2}/^Cached:/{c=$2}/^SReclaimable:/{r=$2}/^Shmem:/{s=$2}END{if(!have)a=f+b+c+r-s;if(t>0)printf "memory %.0f %.0f\n",t*1024,a*1024}' /proc/meminfo 2>/dev/null
+awk 'NR>2{gsub(":"," ");if($1!="lo")printf "net %s %.0f %.0f\n",$1,$2,$10}' /proc/net/dev 2>/dev/null
+df -Pk -x tmpfs -x devtmpfs 2>/dev/null | awk 'NR>1 && $2>0 {mount=$6;for(i=7;i<=NF;i++)mount=mount " " $i;printf "disk %.0f %.0f %s\n",$2*1024,$4*1024,mount}'
+if [ -r /proc/net/tcp ]; then awk '$4=="01"{n++}END{printf "connections %.0f\n",n}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; fi
+printf '__OPENTERM_METRICS_END__\n'
+done`)
+
+var macMetricsCommand = singleLineScript(`: "OpenTerm Metrics"
+export LC_ALL=C
+top -l 2 -s 1 -n 0 2>/dev/null | awk '/CPU usage:/{v=$(NF-1);gsub("%","",v);printf "cpu_percent %.2f\n",100-v}'
+vm_stat 2>/dev/null | awk -v t="$(sysctl -n hw.memsize)" '/page size of/{for(i=1;i<=NF;i++)if($i=="of")p=$(i+1)}/Pages free:/{f=$3}/Pages inactive:/{a=$3}/Pages speculative:/{s=$3}/Pages purgeable:/{r=$3}END{gsub("\\.","",f);gsub("\\.","",a);gsub("\\.","",s);gsub("\\.","",r);if(p>0&&t>0)printf "memory %.0f %.0f\n",t,(f+a+s+r)*p}'
+netstat -ibn 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++){if($i=="Ibytes")rx=i;if($i=="Obytes")tx=i}}$3~/^<Link/ && $1!="lo0" && rx>0 && tx>0 {printf "net %s %.0f %.0f\n",$1,$rx,$tx}'
+df -Pk 2>/dev/null | awk 'NR>1 && $2>0 {mount=$6;for(i=7;i<=NF;i++)mount=mount " " $i;printf "disk %.0f %.0f %s\n",$2*1024,$4*1024,mount}'
+netstat -an -p tcp 2>/dev/null | awk '$NF=="ESTABLISHED"{n++}END{printf "connections %.0f\n",n}'`)
+
+// Process viewers print the whole command line. A raw newline in it would break
+// out of their row, so join the script's lines before sending it.
+func singleLineScript(script string) string {
+	script = strings.ReplaceAll(script, "; do\n", "; do ")
+	return strings.ReplaceAll(script, "\n", "; ")
+}
+
+const windowsMetricsScript = `$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);$os=Get-CimInstance Win32_OperatingSystem;$cpu=Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'";$m=@{};if($os){$m.memory_total=[uint64]$os.TotalVisibleMemorySize*1024;$m.memory_available=[uint64]$os.FreePhysicalMemory*1024};if($cpu){$m.cpu_percent=[double]$cpu.PercentProcessorTime};$m.networks=@(Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface|ForEach-Object{@{name=$_.Name;received=[uint64]$_.BytesReceivedPersec;transmitted=[uint64]$_.BytesSentPersec}});$m.disks=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|ForEach-Object{@{mount=$_.DeviceID;total=[uint64]$_.Size;available=[uint64]$_.FreeSpace}});$tcp=@(Get-CimInstance Win32_PerfFormattedData_Tcpip_TCPv4;Get-CimInstance Win32_PerfFormattedData_Tcpip_TCPv6);if($tcp.Count){$m.connections=[uint64](($tcp|Measure-Object ConnectionsEstablished -Sum).Sum)};$m|ConvertTo-Json -Depth 4 -Compress`
+
+func windowsMetricsCommand() string {
+	// Keep a readable, silent label at the start of the script in the process
+	// command line. The probe remains encoded so neither CMD nor PowerShell can
+	// expand its variables or damage its nested quotes before it runs.
+	words := utf16.Encode([]rune(windowsMetricsScript))
+	data := make([]byte, len(words)*2)
+	for i, word := range words {
+		binary.LittleEndian.PutUint16(data[i*2:], word)
+	}
+	return fmt.Sprintf(`powershell.exe -NoLogo -NoProfile -NonInteractive -Command "[void]'OpenTerm Metrics'; & ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('%s'))))"`, base64.StdEncoding.EncodeToString(data))
+}
+
+const linuxMetricsFrameEnd = "__OPENTERM_METRICS_END__\n"
+
+type linuxMetricsStream struct {
+	session *ssh.Session
+	stdin   io.WriteCloser
+	stdout  *bufio.Reader
+	started bool
+}
+
+func readLinuxMetricsFrame(reader *bufio.Reader) (string, error) {
+	var output metricsOutput
+	for {
+		line, err := reader.ReadSlice('\n')
+		if string(line) == linuxMetricsFrameEnd {
+			return output.String(), nil
+		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return "", err
+		}
+		if _, err := output.Write(line); err != nil {
+			return "", err
+		}
+	}
+}
+
+// One request-driven shell per SSH connection stays identifiable between samples.
+// Waiting on stdin uses no polling loop or artificial sleep on the remote host.
+func readLinuxMetricsOutput(s *Session, command string) (output string, err error) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if s.metrics == nil {
+		channel, createErr := s.client.NewSession()
+		if createErr != nil {
+			return "", createErr
+		}
+		stdin, pipeErr := channel.StdinPipe()
+		if pipeErr != nil {
+			channel.Close()
+			return "", pipeErr
+		}
+		stdout, pipeErr := channel.StdoutPipe()
+		if pipeErr != nil {
+			channel.Close()
+			return "", pipeErr
+		}
+		channel.Stderr = io.Discard
+		s.metrics = &linuxMetricsStream{session: channel, stdin: stdin, stdout: bufio.NewReader(stdout)}
+	}
+	stream := s.metrics
+	timedOut := make(chan struct{})
+	timer := time.AfterFunc(6*time.Second, func() { stream.session.Close(); close(timedOut) })
+	defer func() {
+		if !timer.Stop() {
+			<-timedOut
+			err = fmt.Errorf("Linux metrics request timed out")
+		}
+		if err != nil {
+			stream.session.Close()
+			s.metrics = nil
+		}
+	}()
+	if !stream.started {
+		if err = stream.session.Start(command); err != nil {
+			return "", err
+		}
+		stream.started = true
+	}
+	if _, err = io.WriteString(stream.stdin, "sample\n"); err != nil {
+		return "", err
+	}
+	return readLinuxMetricsFrame(stream.stdout)
+}
+
+type metricsOutput struct{ bytes.Buffer }
+
+func (output *metricsOutput) Write(data []byte) (int, error) {
+	if output.Len()+len(data) > 64*1024 {
+		return 0, fmt.Errorf("host metrics exceed 64 KiB")
+	}
+	return output.Buffer.Write(data)
+}
+
+func readMetricsOutput(client *ssh.Client, command string) (string, error) {
+	session, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	var output metricsOutput
+	session.Stdout = &output
+	session.Stderr = io.Discard
+	timer := time.AfterFunc(6*time.Second, func() { session.Close() })
+	defer timer.Stop()
+	if err := session.Run(command); err != nil {
+		return "", err
+	}
+	return output.String(), nil
+}
+
+func parseMetricsOutput(output string) (DeviceMetrics, error) {
+	var metrics DeviceMetrics
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		value, err := strconv.ParseUint(fields[1], 10, 64)
+		if fields[0] == "cpu_percent" {
+			percent, parseErr := strconv.ParseFloat(fields[1], 32)
+			if parseErr == nil && percent >= 0 && percent <= 100 {
+				v := float32(percent)
+				metrics.CPUPercent = &v
+			}
+			continue
+		}
+		switch fields[0] {
+		case "cpu", "memory", "disk":
+			if err != nil || len(fields) < 3 {
+				continue
+			}
+			second, parseErr := strconv.ParseUint(fields[2], 10, 64)
+			if parseErr != nil || second > value {
+				continue
+			}
+			switch fields[0] {
+			case "cpu":
+				metrics.CPUTotal, metrics.CPUIdle = &value, &second
+			case "memory":
+				metrics.MemoryTotal, metrics.MemoryAvailable = &value, &second
+			case "disk":
+				if len(fields) >= 4 && value > 0 {
+					metrics.Disks = append(metrics.Disks, DiskUsage{Mount: strings.Join(fields[3:], " "), Total: value, Available: second})
+				}
+			}
+		case "net":
+			if len(fields) != 4 {
+				continue
+			}
+			rx, rxErr := strconv.ParseUint(fields[2], 10, 64)
+			tx, txErr := strconv.ParseUint(fields[3], 10, 64)
+			if rxErr == nil && txErr == nil {
+				metrics.Networks = append(metrics.Networks, NetworkCounters{Name: fields[1], Received: rx, Transmitted: tx})
+			}
+		case "connections":
+			if err == nil {
+				metrics.Connections = &value
+			}
+		}
+	}
+	if metrics.CPUTotal == nil && metrics.CPUPercent == nil && metrics.MemoryTotal == nil {
+		return metrics, fmt.Errorf("host returned no usable metrics")
+	}
+	return metrics, nil
+}
+
+func (a *Agent) deviceMetrics(m Msg) {
+	s := a.getSess(m.Session)
+	if s == nil {
+		a.send(Msg{ID: m.ID, Ok: false, Err: "no session"})
+		return
+	}
+	s.mu.Lock()
+	platform := strings.ToLower(s.platform)
+	s.mu.Unlock()
+	var command string
+	switch {
+	case strings.Contains(platform, "linux"):
+		command = "sh -c '" + strings.ReplaceAll(linuxMetricsCommand, "'", "'\"'\"'") + "'"
+	case strings.Contains(platform, "darwin"):
+		command = "sh -c '" + strings.ReplaceAll(macMetricsCommand, "'", "'\"'\"'") + "'"
+	case strings.Contains(platform, "windows"):
+		command = windowsMetricsCommand()
+	default:
+		a.send(Msg{ID: m.ID, Ok: false, Err: "host monitoring is unavailable for this platform"})
+		return
+	}
+	var output string
+	var err error
+	if strings.Contains(platform, "linux") {
+		output, err = readLinuxMetricsOutput(s, command)
+	} else {
+		output, err = readMetricsOutput(s.client, command)
+	}
+	var metrics DeviceMetrics
+	if err == nil {
+		if strings.Contains(platform, "windows") {
+			err = json.Unmarshal([]byte(strings.TrimPrefix(output, "\ufeff")), &metrics)
+		} else {
+			metrics, err = parseMetricsOutput(output)
+		}
+	}
+	if err != nil {
+		a.send(Msg{ID: m.ID, Ok: false, Err: "host monitoring: " + err.Error()})
+		return
+	}
+	if metrics.CPUTotal == nil && metrics.CPUPercent == nil && metrics.MemoryTotal == nil {
+		a.send(Msg{ID: m.ID, Ok: false, Err: "host returned no usable metrics"})
+		return
+	}
+	a.send(Msg{ID: m.ID, Ok: true, Metrics: &metrics})
+}
+
+// Transfer path validation and atomic downloads.
+
+// A tree path is always a slash-separated path relative to the selected root.
+func remoteTreePath(root, relative string) (string, error) {
+	if !fs.ValidPath(relative) || strings.ContainsAny(relative, "\\:\x00") {
+		return "", fmt.Errorf("invalid relative transfer path %q", relative)
+	}
+	if relative == "." {
+		return root, nil
+	}
+	for _, component := range strings.Split(relative, "/") {
+		// Windows servers can normalize a component made of dots and spaces.
+		if strings.TrimRight(component, ". ") == "" {
+			return "", fmt.Errorf("invalid relative transfer path %q", relative)
+		}
+	}
+	return path.Join(root, relative), nil
+}
+
+func localTreePath(relative string) (string, error) {
+	name, err := filepath.Localize(relative)
+	if err != nil {
+		return "", fmt.Errorf("invalid local transfer path %q: %w", relative, err)
+	}
+	return name, nil
+}
+
+type remoteTreeReader interface {
+	Lstat(string) (os.FileInfo, error)
+	ReadDir(string) ([]os.FileInfo, error)
+}
+
+func walkRemoteTree(client remoteTreeReader, root string, visit func(string, string, os.FileInfo) error) error {
+	info, err := client.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("remote tree root is not a directory")
+	}
+	var walk func(string, string, os.FileInfo, int) error
+	walk = func(remote, relative string, info os.FileInfo, depth int) error {
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil // Skip symlinks and special files.
+		}
+		if err := visit(remote, relative, info); err != nil || !info.IsDir() {
+			return err
+		}
+		if depth >= 256 {
+			return fmt.Errorf("remote folder nesting exceeds the transfer limit")
+		}
+		entries, err := client.ReadDir(remote)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "/\\\x00") {
+				return fmt.Errorf("invalid remote directory entry %q", name)
+			}
+			if err := walk(path.Join(remote, name), path.Join(relative, name), entry, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root, ".", info, 0)
+}
+
+func openDownloadRoot(local string) (*os.Root, error) {
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(local)
+}
+
+func copyRemoteToRoot(client *sftp.Client, remote string, root *os.Root, local string) error {
+	info, err := client.Lstat(remote)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("remote file is not a regular file: %s", remote)
+	}
+	src, err := client.Open(remote)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	return writeTreeFile(root, local, src, info)
+}
+
+func writeTreeFile(root *os.Root, local string, src io.Reader, info os.FileInfo) error {
+	if err := root.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+		return err
+	}
+	// Replace the directory entry instead of truncating a possibly hard-linked
+	// destination. Only publish a file after the copy finishes.
+	tmp := ".openterm-download-" + rand.Text()
+	dst, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	_, copyErr := io.Copy(dst, src)
+	if copyErr == nil && info != nil {
+		preserveDownloadTime(dst, info.ModTime())
+	}
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return root.Rename(tmp, local)
 }

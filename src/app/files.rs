@@ -4,6 +4,7 @@ use super::{
     BinaryFileDialog, OpenTerm, PendingLocalFile, PendingRemote, PendingRemoteFile,
     PendingRemoteWrite, TransferResult,
 };
+use crate::media::{FileContent, MediaView};
 use crate::ssh::SftpHandle;
 use crate::wake;
 use anyhow::{anyhow, Context};
@@ -89,6 +90,28 @@ fn read_editor_file(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
 }
 
 impl OpenTerm {
+    fn open_file_media(&mut self, path: &Path, session: Option<u64>, media: MediaView) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let key = if let Some(id) = session {
+            PathBuf::from(format!("remote-{id}")).join(
+                path.to_string_lossy()
+                    .trim_start_matches(['/', '\\'])
+                    .replace(':', "_"),
+            )
+        } else {
+            path.to_owned()
+        };
+        self.editor.open_media(&key, name, media);
+        self.show_editor = true;
+        if self.settings_tab == super::SettingsTab::Active {
+            self.settings_tab = super::SettingsTab::Background;
+        }
+    }
+
     pub(super) fn large_file_notice(&mut self, ctx: &egui::Context) {
         self.flash = Some((
             crate::editor::LARGE_FILE_NOTICE.into(),
@@ -101,8 +124,14 @@ impl OpenTerm {
         let (tx, rx) = mpsc::channel();
         let request_path = path.clone();
         std::thread::spawn(move || {
-            let result = read_editor_file(&request_path, MAX_LOCAL_EDITOR_FILE)
-                .with_context(|| format!("read {}", request_path.display()));
+            let result = (|| {
+                if crate::media::media_kind(&request_path).is_some() {
+                    return Ok(FileContent::Media(MediaView::new(request_path.clone())?));
+                }
+                let bytes = read_editor_file(&request_path, MAX_LOCAL_EDITOR_FILE)
+                    .with_context(|| format!("read {}", request_path.display()))?;
+                crate::media::prepare_bytes(&request_path, bytes)
+            })();
             let _ = tx.send(result);
             wake::poke();
         });
@@ -127,7 +156,23 @@ impl OpenTerm {
         let (tx, rx) = mpsc::channel();
         let request_path = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(sftp.read_file(&request_path));
+            let result = (|| {
+                if crate::media::media_kind(Path::new(&request_path)).is_some() {
+                    let local = crate::media::media_cache_path(&request_path)?;
+                    if let Err(error) =
+                        sftp.download(&request_path, &local.to_string_lossy(), false)
+                    {
+                        let _ = std::fs::remove_file(&local);
+                        return Err(error);
+                    }
+                    return Ok(FileContent::Media(MediaView::new(local)?));
+                }
+                crate::media::prepare_bytes(
+                    Path::new(&request_path),
+                    sftp.read_file(&request_path)?,
+                )
+            })();
+            let _ = tx.send(result);
             wake::poke();
         });
         self.pending_remote_files.push(PendingRemoteFile {
@@ -207,7 +252,10 @@ impl OpenTerm {
                 Ok(result) => {
                     let p = self.pending_remote_files.remove(i);
                     match result {
-                        Ok(bytes) if !crate::editor::is_text_bytes(&bytes) => {
+                        Ok(FileContent::Media(media)) => {
+                            self.open_file_media(Path::new(&p.path), Some(p.session_id), media);
+                        }
+                        Ok(FileContent::Bytes(bytes)) if !crate::editor::is_text_bytes(&bytes) => {
                             let local = suggested_download_path(&p.path, "download.bin");
                             self.binary_file_dialog = Some(BinaryFileDialog {
                                 remote: p.path,
@@ -216,10 +264,14 @@ impl OpenTerm {
                                 error: None,
                             });
                         }
-                        Ok(bytes) => match self.editor.open_remote(p.session_id, &p.path, bytes) {
-                            Ok(()) => self.show_editor = true,
-                            Err(e) => self.say(ctx, format!("can't open remote file: {e}"), true),
-                        },
+                        Ok(FileContent::Bytes(bytes)) => {
+                            match self.editor.open_remote(p.session_id, &p.path, bytes) {
+                                Ok(()) => self.show_editor = true,
+                                Err(e) => {
+                                    self.say(ctx, format!("can't open remote file: {e}"), true)
+                                }
+                            }
+                        }
                         Err(e) => self.say(ctx, format!("can't open remote file: {e}"), true),
                     }
                 }
@@ -274,10 +326,15 @@ impl OpenTerm {
                 Ok(result) => {
                     let pending = self.pending_local_files.remove(i);
                     match result {
-                        Ok(bytes) => match self.editor.open_bytes(&pending.path, bytes) {
-                            Ok(()) => self.show_editor = true,
-                            Err(error) => self.say(ctx, format!("can't open: {error}"), true),
-                        },
+                        Ok(FileContent::Media(media)) => {
+                            self.open_file_media(&pending.path, None, media);
+                        }
+                        Ok(FileContent::Bytes(bytes)) => {
+                            match self.editor.open_bytes(&pending.path, bytes) {
+                                Ok(()) => self.show_editor = true,
+                                Err(error) => self.say(ctx, format!("can't open: {error}"), true),
+                            }
+                        }
                         Err(error) => self.say(ctx, format!("can't open: {error}"), true),
                     }
                 }
