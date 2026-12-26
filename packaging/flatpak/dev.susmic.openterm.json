@@ -34,7 +34,7 @@
       "buildsystem": "simple",
       "build-commands": [
         "mkdir -p target/native",
-        "zig build-lib native/fastgrid.zig -O ReleaseFast -fPIC -femit-bin=target/native/libfastgrid.a",
+        "zig build-lib native/fastgrid.zig -O ReleaseFast -mcpu baseline -fPIC -femit-bin=target/native/libfastgrid.a",
         "env -u FLATPAK_ID cargo test --locked --offline",
         "cargo build --release --locked --offline",
         "cd agent && GOFLAGS=-mod=vendor go test -short ./...",
